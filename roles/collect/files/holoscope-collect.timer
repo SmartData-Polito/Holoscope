@@ -1,0 +1,9 @@
+[Unit]
+Description=Fetch the finished recordings every 10 minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitInactiveSec=10min
+
+[Install]
+WantedBy=timers.target

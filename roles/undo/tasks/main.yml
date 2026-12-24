@@ -1,0 +1,14 @@
+- name: Install the protection of the access
+  ansible.builtin.copy: {src: holoscope-undo, dest: /usr/local/sbin/holoscope-undo, mode: "0755"}
+
+- name: Install the services of the protection
+  ansible.builtin.copy: {src: "{{ item }}", dest: "/etc/systemd/system/{{ item }}", mode: "0644"}
+  loop: [holoscope-undo.service, holoscope-undo-boot.service]
+
+- name: Enable the service for the next start
+  ansible.builtin.systemd_service: {name: holoscope-undo-boot, enabled: true, daemon_reload: true}
+
+- name: Undo an unfinished change of a former run
+  ansible.builtin.command: holoscope-undo restore
+  register: undo_restored
+  changed_when: "'restored' in undo_restored.stdout"

@@ -1,0 +1,83 @@
+# K3s applies the files in this directory.
+- name: Install the definition of an experiment
+  ansible.builtin.copy: {src: experiments.yaml, dest: /var/lib/rancher/k3s/server/manifests/holoscope-experiments.yaml, mode: "0600"}
+
+- name: Install the objects of the platform
+  ansible.builtin.template: {src: holoscope.yaml.j2, dest: /var/lib/rancher/k3s/server/manifests/holoscope.yaml, mode: "0600"}
+  vars: {images: "{{ platform_images }}"}
+
+- name: Wait until the cluster knows experiments
+  ansible.builtin.command: k3s kubectl wait --for=condition=Established crd/experiments.holoscope.io --timeout=10s
+  register: platform_crd
+  until: platform_crd.rc == 0
+  retries: 12
+  delay: 5
+  changed_when: false
+
+- name: Wait until the cluster has the namespaces of the sensors
+  ansible.builtin.command: "k3s kubectl get namespace {{ item }}"
+  loop: "{{ groups['sensors'] | default([]) }}"
+  register: platform_namespaces
+  until: platform_namespaces.rc == 0
+  retries: 12
+  delay: 5
+  changed_when: false
+
+- name: Create the directory of the contents
+  ansible.builtin.file: {path: /etc/holoscope/contents, state: directory, mode: "0700"}
+  when: platform_contents | length > 0
+
+- name: Copy the contents
+  ansible.builtin.copy: {src: "{{ item.value }}/", dest: "/etc/holoscope/contents/{{ item.key }}/", mode: "0600", directory_mode: "0700"}
+  loop: "{{ platform_contents | dict2items }}"
+
+- name: Give the contents to the cluster
+  ansible.builtin.shell: |
+    set -euo pipefail
+    k3s kubectl create secret generic {{ item[1] | quote }} -n {{ item[0] | quote }} \
+      --from-file={{ ('/etc/holoscope/contents/' ~ item[1] ~ '/') | quote }} --dry-run=client -o yaml |
+      k3s kubectl apply --server-side -f -
+  args: {executable: /bin/bash}
+  loop: "{{ groups['sensors'] | default([]) | product(platform_contents) }}"
+  changed_when: false
+
+- name: Create the directory of the Helm version
+  ansible.builtin.file: {path: "/opt/holoscope/helm-{{ helm_version }}", state: directory, mode: "0755"}
+
+- name: Download Helm
+  ansible.builtin.get_url:
+    url: "{{ platform_helm_url }}"
+    dest: "/opt/holoscope/helm-{{ helm_version }}.tar.gz"
+    checksum: "sha256:{{ helm_sha256 }}"
+    mode: "0644"
+
+- name: Unpack Helm
+  ansible.builtin.unarchive:
+    src: "/opt/holoscope/helm-{{ helm_version }}.tar.gz"
+    dest: "/opt/holoscope/helm-{{ helm_version }}"
+    remote_src: true
+    extra_opts: [--strip-components=1]
+    creates: "/opt/holoscope/helm-{{ helm_version }}/helm"
+
+# The archive names another user as the owner of its files.
+- name: Give the files of Helm to root
+  ansible.builtin.file: {path: "/opt/holoscope/helm-{{ helm_version }}", state: directory, owner: root, group: root, recurse: true}
+
+- name: Link Helm
+  ansible.builtin.file: {src: "/opt/holoscope/helm-{{ helm_version }}/helm", dest: /usr/local/bin/helm, state: link, force: true}
+
+- name: Install the chart of the experiments
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/chart/{{ item }}"
+    dest: /usr/local/share/holoscope/chart/
+    mode: preserve
+  loop: [Chart.yaml, values.yaml, values.schema.json, images.yaml, honeypots, templates]
+
+- name: Set the cluster for kubectl and Helm
+  ansible.builtin.copy:
+    content: "export KUBECONFIG=/etc/rancher/k3s/k3s.yaml\n"
+    dest: /etc/profile.d/holoscope.sh
+    mode: "0644"
+
+- name: Link kubectl
+  ansible.builtin.file: {src: k3s, dest: /usr/local/bin/kubectl, state: link}

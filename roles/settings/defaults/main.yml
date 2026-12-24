@@ -1,0 +1,12 @@
+# The control network connects each sensor with the controller, and no sensor with another one. The inventory gives
+#   control_address      of every machine: 10.99.0.1/24 at the controller, 10.99.0.2/32 at a sensor
+#   controller_endpoint  of the controller: the address where the sensors reach it
+control_port: 51820
+control_ssh_port: 22  # port of SSH on a sensor, where the controller collects the recordings
+control_controller: "{{ hostvars[groups['controller'][0]].control_address | split('/') | first }}"
+control_endpoint: "{{ hostvars[groups['controller'][0]].controller_endpoint }}"
+
+# Public keys of the machines. The playbook writes them, and they belong to the inventory.
+keys: "{{ inventory_dir }}/keys"
+
+capture_user: 47000  # number of the user and the group holoscope-capture on a sensor

@@ -1,0 +1,15 @@
+# A site whose network routes the captured addresses to the sensor.
+version: 2
+ethernets:
+  mgmt:
+    match: {macaddress: "52:54:00:00:01:02"}
+    set-name: mgmt
+    dhcp4: true
+    dhcp4-overrides: {use-routes: false, use-dns: false}
+  wan:
+    match: {macaddress: "52:54:00:00:02:02"}
+    set-name: wan
+    addresses: [198.18.3.2/24]
+    nameservers: {addresses: [198.18.3.1]}
+    routes:
+      - {to: default, via: 198.18.3.1}

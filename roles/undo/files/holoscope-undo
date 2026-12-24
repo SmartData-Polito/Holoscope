@@ -1,0 +1,79 @@
+#!/bin/sh
+# Protects the access to a machine while its rules or its tunnel change.
+#   arm [SECONDS]   save the files that work, and restore them in 5 minutes, or in the given number of seconds
+#   keep            the access still works: forget the saved files
+#   restore [boot]  put the saved files back and print "restored". The timer starts it. A boot after a restart in between
+#                   starts it with "boot": the services of that boot read the files.
+set -eu
+saved=/var/lib/holoscope/undo
+rules=/etc/holoscope/rules.nft
+tunnel=/etc/wireguard/control0.conf
+
+# Each function returns one part to its saved state. A failure of one leaves the other untouched.
+restore_rules() {
+  if [ -e $saved/rules.nft ]; then
+    cp -p $saved/rules.nft $rules || return 1
+  else  # there were no rules before
+    rm -f $rules || return 1
+  fi
+  if [ -e $saved/nftables ]; then  # its rules are loaded before those of Holoscope, as at boot
+    systemctl enable --quiet nftables || return 1
+    if [ "$1" = boot ]; then systemctl start --no-block nftables; else systemctl start nftables; fi || return 1
+  fi
+  if [ "$1" = boot ]; then return 0; fi
+  if [ -e $rules ]; then
+    nft -f $rules
+  else
+    nft destroy table inet holoscope && nft destroy table bridge holoscope && nft destroy table ip holoscope_net
+  fi
+}
+
+restore_tunnel() {
+  if [ -e $saved/control0.conf ]; then
+    cp -p $saved/control0.conf $tunnel || return 1
+  else  # there was no tunnel before
+    rm -f $tunnel || return 1
+  fi
+  if [ "$1" = boot ]; then return 0; fi
+  if [ -e $tunnel ]; then
+    systemctl restart wg-quick@control0
+  elif ip link show control0 >/dev/null 2>&1; then  # wg-quick needs the file to stop the tunnel
+    ip link delete control0 || return 1
+    systemctl disable --quiet wg-quick@control0 || return 1
+    systemctl reset-failed wg-quick@control0 2>/dev/null || true
+  fi
+}
+
+case ${1:-} in
+arm)
+  systemctl stop holoscope-undo-timer.timer 2>/dev/null || true
+  if [ ! -e $saved ]; then  # the saved files of an unfinished change are the ones that work
+    rm -rf $saved.new
+    mkdir -p "$(dirname $saved)"
+    mkdir -m 0700 $saved.new
+    for file in $rules $tunnel; do
+      if [ -e "$file" ]; then cp -p "$file" $saved.new/; fi
+    done
+    if systemctl is-enabled --quiet nftables; then touch $saved.new/nftables; fi
+    mv $saved.new $saved
+  fi
+  systemctl reset-failed holoscope-undo-timer.timer holoscope-undo-timer.service 2>/dev/null || true
+  systemd-run --quiet --unit=holoscope-undo-timer --on-active="${2:-300}" --timer-property=AccuracySec=1s systemctl start holoscope-undo.service ;;
+keep)
+  systemctl stop holoscope-undo-timer.timer 2>/dev/null || true
+  rm -rf $saved ;;
+restore)
+  [ -e $saved ] || exit 0
+  failed=0
+  restore_rules "${2:-}" || failed=1
+  restore_tunnel "${2:-}" || failed=1
+  if [ $failed = 1 ]; then  # the saved files stay, and the next call or the next boot restores them again
+    echo "holoscope-undo: the former state is incomplete" >&2
+    exit 1
+  fi
+  rm -rf $saved
+  echo restored ;;
+*)
+  echo "usage: holoscope-undo arm [SECONDS] | keep | restore [boot]" >&2
+  exit 2 ;;
+esac

@@ -1,0 +1,19 @@
+[Unit]
+Description=Captured addresses, silent until an experiment takes them
+After=network-online.target holoscope-rules.service
+Wants=network-online.target
+Requires=holoscope-rules.service
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/local/sbin/holoscope addresses
+ExecReload=/usr/local/sbin/holoscope addresses
+CapabilityBoundingSet=CAP_NET_ADMIN
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+
+[Install]
+WantedBy=multi-user.target

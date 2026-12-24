@@ -1,0 +1,141 @@
+{{- $h := include "honeypot" . | fromYaml }}
+{{- $name := .Release.Name }}
+{{- if gt (len $name) 40 }}{{ fail "the name of an experiment has up to 40 characters" }}{{ end }}
+{{- $labels := dict "holoscope.io/experiment" $name "app.kubernetes.io/managed-by" .Release.Service }}
+{{- range $sensor, $addresses := .Values.sensors }}
+---
+apiVersion: holoscope.io/v1
+kind: Experiment
+metadata:
+  name: {{ $name | quote }}
+  namespace: {{ $sensor | quote }}
+  labels: {{ toJson $labels }}
+spec:
+  addresses: {{ toJson $addresses }}
+  {{- with $h.tcpPorts }}
+  tcpPorts: {{ . | quote }}
+  {{- end }}
+  ports: {{ toJson $h.ports }}
+  brakes: {{ toYaml $.Values.brakes | nindent 4 }}
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: {{ $name | quote }}
+  namespace: {{ $sensor | quote }}
+  labels: {{ toJson $labels }}
+spec:
+  selector:
+    matchLabels: {holoscope.io/experiment: {{ $name | quote }}}
+  revisionHistoryLimit: 2
+  template:
+    metadata:
+      labels: {holoscope.io/experiment: {{ $name | quote }}}
+      annotations:
+        holoscope.io/collect: {{ toJson ($h.collect | default dict) | quote }}
+        holoscope.io/files: {{ toJson $h.files | sha256sum | trunc 12 | quote }}  # changed files restart the honeypot
+    spec:
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms: [{matchFields: [{key: metadata.name, operator: In, values: [{{ $sensor | quote }}]}]}]
+      runtimeClassName: gvisor
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      # The sensor sends the queries of honeypots with outbound access to its resolver, whatever address they have.
+      dnsPolicy: None
+      dnsConfig: {nameservers: [{{ if $.Values.brakes.outbound.enabled }}10.43.0.10{{ else }}127.0.0.1{{ end }}]}
+      terminationGracePeriodSeconds: 5
+      securityContext:
+        runAsNonRoot: true
+        runAsUser: {{ $h.user | default 65534 }}
+        runAsGroup: {{ $h.user | default 65534 }}
+        fsGroup: {{ $h.user | default 65534 }}
+        seccompProfile: {type: RuntimeDefault}
+      containers:
+        - name: honeypot
+          image: {{ $h.image | quote }}
+          {{- with $h.args }}
+          args: {{ toJson . }}
+          {{- end }}
+          {{- with $h.env }}
+          env:
+            {{- range $key, $value := . }}
+            - {name: {{ $key | quote }}, value: {{ $value | quote }}}
+            {{- end }}
+          {{- end }}
+          resources: {{ toJson $h.resources }}
+          {{- with $h.check }}
+          # The kubelet of the sensor runs the check inside the pod, also without the cluster. The container is not ready
+          # before its first check passes. After three failed checks in a row the kubelet restarts the container.
+          startupProbe:
+            exec: {command: {{ toJson .command }}}
+            periodSeconds: 5
+            timeoutSeconds: 10
+            failureThreshold: {{ div (add (.start | default 60 | int) 4) 5 }}
+          livenessProbe:
+            exec: {command: {{ toJson .command }}}
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 3
+          {{- end }}
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL]}
+          volumeMounts:
+            {{- range $directory, $_ := $h.files }}
+            - {name: files-{{ include "directory" $directory }}, mountPath: {{ $directory | quote }}, readOnly: true}
+            {{- end }}
+            {{- with $h.content }}
+            - {name: content, mountPath: {{ .directory | quote }}, readOnly: true}
+            {{- end }}
+            {{- range $path, $_ := $h.writable }}
+            - {name: writable-{{ include "directory" $path }}, mountPath: {{ $path | quote }}}
+            {{- end }}
+      volumes:
+        {{- range $directory, $_ := $h.files }}
+        - {name: files-{{ include "directory" $directory }}, configMap: {name: {{ printf "%s-%s" $name (include "directory" $directory) | quote }}}}
+        {{- end }}
+        {{- with $h.content }}
+        - {name: content, secret: {secretName: {{ .secret | quote }}}}
+        {{- end }}
+        {{- range $path, $size := $h.writable }}
+        - {name: writable-{{ include "directory" $path }}, emptyDir: {medium: Memory, sizeLimit: {{ $size | quote }}}}
+        {{- end }}
+---
+# The agent enforces every brake. This policy holds also while its rules are absent.
+apiVersion: networking.k8s.io/v1
+kind: NetworkPolicy
+metadata:
+  name: {{ $name | quote }}
+  namespace: {{ $sensor | quote }}
+  labels: {{ toJson $labels }}
+spec:
+  podSelector:
+    matchLabels: {holoscope.io/experiment: {{ $name | quote }}}
+  policyTypes: [Ingress, Egress]
+  ingress:
+    - ports:
+        {{- range $h.ports }}
+        - {port: {{ .targetPort }}, protocol: {{ .protocol | default "TCP" }}}
+        {{- end }}
+  {{- if $.Values.brakes.outbound.enabled }}
+  egress:
+    - to:
+        - ipBlock:
+            cidr: 0.0.0.0/0
+            except: [10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16]
+    - ports: [{port: 53, protocol: UDP}, {port: 53, protocol: TCP}]
+  {{- end }}
+{{- range $directory, $content := $h.files }}
+---
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ printf "%s-%s" $name (include "directory" $directory) | quote }}
+  namespace: {{ $sensor | quote }}
+  labels: {{ toJson $labels }}
+data: {{ toJson $content }}
+{{- end }}
+{{- end }}

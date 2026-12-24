@@ -1,0 +1,21 @@
+[Unit]
+Description=Send the collected files to the S3 storage
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+TimeoutStartSec=12h
+ExecStart=/usr/local/sbin/holoscope-upload
+LoadCredential=s3:/etc/holoscope/s3.env
+User=holoscope-upload
+SupplementaryGroups=holoscope-collect
+StateDirectory=holoscope-upload
+UMask=0027
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+CapabilityBoundingSet=
+MemoryMax=512M

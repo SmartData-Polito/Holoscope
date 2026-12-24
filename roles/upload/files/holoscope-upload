@@ -1,0 +1,184 @@
+#!/usr/bin/env python3
+"""Send the collected files to an S3 storage.
+
+Usage: holoscope-upload [CONFIG]      default: /etc/holoscope/upload.json
+
+  {"directory": "/srv/holoscope", "endpoint": "https://HOST:PORT", "region": "default",
+   "buckets": {"raw/": "NAME", "raw/files/": "NAME"}, "credentials": "PATH", "state": "/var/lib/holoscope-upload", "keep_days": 7}
+
+Each file below raw/ of the directory becomes one object with the same name. "buckets" gives the bucket for the beginning of
+a name. The longest beginning decides. The key needs only the right to write objects. The credentials file contains
+AWS_ACCESS_KEY_ID=... and AWS_SECRET_ACCESS_KEY=... In a systemd service, "credentials" can be the name of a credential.
+
+The storage answers an upload with the SHA-256 of the object. The program records a file as delivered if this value is the
+one of the local file. The first request creates the object only if its name is free (If-None-Match). If the name exists, a
+second request sends the file on the condition that the ETag of the object is the MD5 of the local file (If-Match), and the
+storage writes the same content again. An object with another content stays, and the program reports a problem and keeps
+the local file. The storage must use the MD5 of the content as the ETag of an object that one request wrote. A file has
+at most 5 GiB, the size of one request.
+
+The program deletes a local file "keep_days" days after its delivery. The list of delivered files is delivered.db in the
+state directory, the result of the last run is upload.json.
+"""
+import base64
+import contextlib
+import hashlib
+import hmac
+import http.client
+import json
+import os
+import sqlite3
+import ssl
+import sys
+import time
+import urllib.parse
+
+LARGEST = 5 << 30  # bytes of one PUT
+FAILURES = 3       # failures of the storage in a row that end a run
+DAY = 86400
+
+
+class UploadError(Exception):
+    """One file was not delivered."""
+
+
+class StorageError(Exception):
+    """The storage does not answer, or refuses the key."""
+
+
+def credentials(path):
+    if not os.path.isabs(path):
+        path = os.path.join(os.environ["CREDENTIALS_DIRECTORY"], path)
+    with open(path, encoding="utf-8") as f:
+        values = dict(line.strip().split("=", 1) for line in f if "=" in line)
+    return values["AWS_ACCESS_KEY_ID"].strip("\"'"), values["AWS_SECRET_ACCESS_KEY"].strip("\"'")
+
+
+class Storage:
+    def __init__(self, config):
+        url = urllib.parse.urlsplit(config["endpoint"])
+        self.secure, self.address, self.host = url.scheme == "https", (url.hostname, url.port), url.netloc
+        self.region, self.buckets, self.keys = config.get("region", "default"), config["buckets"], credentials(config["credentials"])
+
+    def bucket(self, name):
+        matching = [beginning for beginning in self.buckets if name.startswith(beginning)]
+        if not matching:
+            raise UploadError(f"{name}: no bucket is set for this file")
+        return self.buckets[max(matching, key=len)]
+
+    def sign(self, path, headers, now):
+        """Return the headers with an AWS signature, version 4."""
+        key, secret = self.keys
+        stamp = time.strftime("%Y%m%dT%H%M%SZ", time.gmtime(now))
+        headers = {**headers, "host": self.host, "x-amz-date": stamp}
+        names = ";".join(sorted(headers))
+        lines = "".join(f"{name}:{headers[name]}\n" for name in sorted(headers))
+        request = "\n".join(["PUT", path, "", lines, names, headers["x-amz-content-sha256"]])
+        scope = f"{stamp[:8]}/{self.region}/s3/aws4_request"
+        text = "\n".join(["AWS4-HMAC-SHA256", stamp, scope, hashlib.sha256(request.encode()).hexdigest()])
+        signature = ("AWS4" + secret).encode()
+        for part in (*scope.split("/"), text):
+            signature = hmac.digest(signature, part.encode(), "sha256")
+        return {**headers, "authorization": f"AWS4-HMAC-SHA256 Credential={key}/{scope}, SignedHeaders={names}, Signature={signature.hex()}"}
+
+    def put(self, name, body, size, sha256, condition):
+        """Send one object. Return the status, and the checksum that the storage calculated."""
+        path = urllib.parse.quote(f"/{self.bucket(name)}/{name}", safe="/-_.~")
+        # Ceph ignores the checksum, also a wrong one, if the algorithm is not named.
+        headers = self.sign(path, {**condition, "x-amz-content-sha256": sha256.hex(), "x-amz-sdk-checksum-algorithm": "SHA256",
+                                   "x-amz-checksum-sha256": base64.b64encode(sha256).decode()}, time.time())
+        options = {"context": ssl.create_default_context()} if self.secure else {}
+        connection = (http.client.HTTPSConnection if self.secure else http.client.HTTPConnection)(*self.address, timeout=120, **options)
+        with contextlib.closing(connection):
+            try:
+                # The storage can refuse a file before it has received all of it. The answer is still readable.
+                with contextlib.suppress(BrokenPipeError, ConnectionResetError):
+                    connection.request("PUT", path, body, {**headers, "content-length": str(size)})
+                answer = connection.getresponse()
+                message = answer.read(2000).decode("utf-8", "replace")
+            except (OSError, http.client.HTTPException) as e:
+                raise StorageError(f"{self.host}: {e or type(e).__name__}") from e
+        if answer.status not in (200, 412):
+            error = StorageError if answer.status in (401, 403) or answer.status >= 500 else UploadError
+            raise error(f"{name}: answer {answer.status} {message[:300]}")
+        return answer.status, answer.headers.get("x-amz-checksum-sha256")
+
+    def deliver(self, name, path):
+        """Return the SHA-256 of the delivered file."""
+        with open(path, "rb") as f:
+            size, sha256, md5 = os.fstat(f.fileno()).st_size, hashlib.sha256(), hashlib.md5(usedforsecurity=False)
+            if size > LARGEST:
+                raise UploadError(f"{name}: {size} bytes are more than one upload can have")
+            while block := f.read(1 << 20):
+                sha256.update(block)
+                md5.update(block)
+            for condition in ({"if-none-match": "*"}, {"if-match": f'"{md5.hexdigest()}"'}):
+                f.seek(0)
+                status, checksum = self.put(name, f, size, sha256.digest(), condition)
+                if status == 200:
+                    if checksum != base64.b64encode(sha256.digest()).decode():
+                        raise UploadError(f"{name}: the storage did not confirm the checksum, its answer was {checksum}")
+                    return sha256.hexdigest()
+        raise UploadError(f"{name}: the storage has another file with this name")
+
+
+def finished(directory):
+    """Return (name, path, size, time) of all finished files, the oldest first."""
+    result = []
+    for folder, _, files in os.walk(os.path.join(directory, "raw")):
+        for file in files:
+            path = os.path.join(folder, file)
+            if not file.endswith(".partial") and os.path.isfile(path) and not os.path.islink(path):
+                s = os.stat(path)
+                result.append((os.path.relpath(path, directory), path, s.st_size, s.st_mtime_ns))
+    return sorted(result, key=lambda r: r[3])
+
+
+def run(config, now=time.time):
+    state, problems, count, total, removed = config.get("state", "/var/lib/holoscope-upload"), [], 0, 0, 0
+    with contextlib.closing(sqlite3.connect(os.path.join(state, "delivered.db"), isolation_level=None)) as db:
+        db.execute("create table if not exists delivered (name text primary key, bytes integer, modified integer, sha256 text, time integer)")
+        files = finished(config["directory"])
+        try:
+            storage, failures = Storage(config), 0
+            for name, path, size, modified in files:
+                if db.execute("select 1 from delivered where name = ? and bytes = ? and modified = ?", (name, size, modified)).fetchone():
+                    continue
+                try:
+                    sha256 = storage.deliver(name, path)
+                except (UploadError, StorageError, OSError) as e:
+                    problems.append(str(e))
+                    failures = failures + 1 if isinstance(e, StorageError) else 0
+                    if failures == FAILURES:
+                        break
+                    continue  # one file that the storage fails on does not hold the others
+                failures = 0
+                db.execute("insert or replace into delivered values (?, ?, ?, ?, ?)", (name, size, modified, sha256, int(now())))
+                count, total = count + 1, total + size
+        except (OSError, KeyError, ValueError) as e:
+            problems.append(f"{type(e).__name__}: {e}")
+        limit = now() - config.get("keep_days", 7) * DAY
+        for name, path, size, modified in files:
+            if db.execute("select 1 from delivered where name = ? and bytes = ? and modified = ? and time < ?", (name, size, modified, limit)).fetchone():
+                os.remove(path)
+                removed += 1
+                with contextlib.suppress(OSError):  # the directory has other files
+                    os.rmdir(os.path.dirname(path))
+    result = {"time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now())), "files": count, "bytes": total, "removed": removed, "problems": problems[:20]}
+    with open(os.path.join(state, "upload.json.new"), "w", encoding="utf-8") as f:
+        json.dump(result, f, indent=1)
+    os.replace(os.path.join(state, "upload.json.new"), os.path.join(state, "upload.json"))
+    print(json.dumps(result), flush=True)
+    return not problems
+
+
+def main():
+    if sys.argv[1:2] in (["-h"], ["--help"]):
+        print(__doc__.strip())
+        return
+    with open(sys.argv[1] if len(sys.argv) > 1 else "/etc/holoscope/upload.json", encoding="utf-8") as f:
+        sys.exit(not run(json.load(f)))
+
+
+if __name__ == "__main__":
+    main()

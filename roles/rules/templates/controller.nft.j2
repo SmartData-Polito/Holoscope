@@ -1,0 +1,45 @@
+#!/usr/sbin/nft -f
+# The controller opens all connections to the sensors, except those of K3s: each sensor reaches the API of the cluster.
+# The rules drop and count other new connections from sensors, and all forwarded packets.
+table inet holoscope
+delete table inet holoscope
+
+table inet holoscope {
+  counter from_sensors { }
+  counter forwarded { }
+  counter forbidden { }
+
+{% set sensors = groups['sensors'] | default([]) | map('extract', hostvars, 'control_address') | map('split', '/') | map('first') | sort %}
+  chain input {
+    type filter hook input priority filter; policy drop;
+    ct state established,related accept
+    iif lo accept
+{% if sensors %}
+    iifname "control0" ip saddr { {{ sensors | join(', ') }} } tcp dport 6443 accept
+{% endif %}
+    iifname "control0" counter name from_sensors drop
+    udp dport {{ control_port }} accept
+    ip saddr { {{ controller_management | join(', ') }} } tcp dport 22 accept
+    icmp type { echo-request, destination-unreachable, time-exceeded } accept
+    icmpv6 type { nd-neighbor-solicit, nd-neighbor-advert, nd-router-advert, destination-unreachable, packet-too-big } accept
+  }
+
+  chain forward {
+    type filter hook forward priority filter; policy drop;
+    counter name forwarded
+  }
+
+  chain output {
+    type filter hook output priority filter; policy accept;
+    oifname { "lo", "control0" } accept
+{% for p in controller_permitted %}
+    ip daddr {{ p.address }} {{ p.protocol | default('tcp') }} dport {{ p.port }} accept
+{% endfor %}
+{% if controller_forbidden %}
+    ct state established,related accept
+    # A connection from before the first load of the rules is not in the connection table until its client sends again.
+    ip daddr { {{ controller_management | join(', ') }} } tcp sport 22 accept
+    ip daddr { {{ controller_forbidden | join(', ') }} } counter name forbidden reject with icmp admin-prohibited
+{% endif %}
+  }
+}

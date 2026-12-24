@@ -1,0 +1,27 @@
+# The archive contains runsc, the containerd shim and the directory gvisor-bin, which must stay next to them.
+- name: Create the version directory
+  ansible.builtin.file: {path: "/opt/holoscope/gvisor-{{ gvisor_version }}", state: directory, mode: "0755"}
+
+- name: Download gVisor
+  ansible.builtin.get_url:
+    url: "{{ gvisor_url }}"
+    dest: "/opt/holoscope/gvisor-{{ gvisor_version }}.tar.zstd"
+    checksum: "sha512:{{ gvisor_sha512 }}"
+    mode: "0644"
+
+- name: Unpack gVisor
+  ansible.builtin.unarchive:
+    src: "/opt/holoscope/gvisor-{{ gvisor_version }}.tar.zstd"
+    dest: "/opt/holoscope/gvisor-{{ gvisor_version }}"
+    remote_src: true
+    owner: root
+    group: root
+    creates: "/opt/holoscope/gvisor-{{ gvisor_version }}/runsc"
+
+- name: Link the programs of this version
+  ansible.builtin.file:
+    src: "/opt/holoscope/gvisor-{{ gvisor_version }}/{{ item }}"
+    dest: "/usr/local/bin/{{ item }}"
+    state: link
+    force: true
+  loop: [runsc, containerd-shim-runsc-v1, gvisor-bin]

@@ -1,0 +1,4 @@
+# Storage: upload_endpoint (https://HOST:PORT), and the bucket for the beginning of a name. The longest one decides:
+# upload_buckets: {raw/: recordings, raw/files/: malware}
+upload_region: default
+upload_keep_days: 7   # a delivered file stays on the controller for this time

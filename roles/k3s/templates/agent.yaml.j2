@@ -1,0 +1,13 @@
+server: https://{{ control_controller }}:6443
+token-file: /etc/rancher/k3s/token
+node-name: {{ inventory_hostname }}
+node-ip: {{ control_address | split('/') | first }}
+pause-image: {{ pause_image }}
+flannel-iface: control0
+flannel-cni-conf: /etc/rancher/k3s/network.conflist
+kubelet-arg:
+  - pod-max-pids={{ k3s_max_processes_per_pod }}
+  # The output of the honeypots is copied at once. These files stay below the limit "ephemeral-storage" of a honeypot:
+  # the kubelet stops a pod that exceeds it.
+  - container-log-max-size=10Mi
+  - container-log-max-files=3

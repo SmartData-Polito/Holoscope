@@ -1,0 +1,43 @@
+# SSH and Telnet honeypot with an emulated shell: https://github.com/cowrie/cowrie
+image: docker.io/cowrie/cowrie:3.1.12@sha256:c1eb55a0c1786fb7e29dad77b51974c50ddc8363c6fbcc876cdcfbd79bedf284
+user: 999
+ports:
+  - {port: 22, targetPort: 2222}
+  - {port: 23, targetPort: 2223}
+env:
+  COWRIE_TELNET_ENABLED: "yes"
+  COWRIE_HONEYPOT_DOWNLOAD_LIMIT_SIZE: "10485760"
+  COWRIE_HONEYPOT_TTYLOG_MIN_FREE: "4194304"
+writable:
+  /cowrie/cowrie-git/etc: 1Mi
+  /cowrie/cowrie-git/var/run: 1Mi
+  /cowrie/cowrie-git/var/log/cowrie: 32Mi
+  /cowrie/cowrie-git/var/lib/cowrie/tty: 32Mi
+  /cowrie/cowrie-git/var/lib/cowrie/downloads: 64Mi
+collect:
+  logs:
+    events: /cowrie/cowrie-git/var/log/cowrie/cowrie.json
+  files:
+    downloads: /cowrie/cowrie-git/var/lib/cowrie/downloads
+    tty: /cowrie/cowrie-git/var/lib/cowrie/tty
+# The check passes without a connection while Cowrie has written to its log in the last 5 minutes. After this time it
+# connects to the SSH port on loopback and expects the banner. Cowrie records this connection with the source 127.0.0.1,
+# as the events cowrie.session.connect and cowrie.session.closed, and in five lines of its output.
+check:
+  command:
+    - /cowrie/cowrie-env/bin/python3
+    - -ISc
+    - |
+      import os, socket, sys, time
+      try:
+          if time.time() - os.stat("/cowrie/cowrie-git/var/log/cowrie/cowrie.json").st_mtime < 300:
+              sys.exit(0)
+      except OSError:
+          pass
+      with socket.create_connection(("127.0.0.1", 2222), 3) as s:
+          s.settimeout(5)
+          sys.exit(s.recv(4) != b"SSH-")
+  start: 300
+resources:
+  requests: {cpu: 100m, memory: 128Mi}
+  limits: {cpu: "1", memory: 384Mi, ephemeral-storage: 256Mi}

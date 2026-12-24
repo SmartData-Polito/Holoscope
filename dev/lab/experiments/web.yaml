@@ -1,0 +1,5 @@
+honeypot: wordpress
+sensors:
+  sensor-1: [203.0.113.0/26]
+  sensor-2: [198.51.100.112/29]
+settings: {content: persona}

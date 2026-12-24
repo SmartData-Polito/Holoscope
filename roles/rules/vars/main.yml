@@ -1,0 +1,7 @@
+# Content of /etc/holoscope/sensor.json, made of the variables in defaults/main.yml.
+# The control network admits the port of SSH of the sensor: the controller collects there.
+rules_sensor: >-
+  {{ {'interface': holoscope_interface, 'routed': holoscope_routed, 'arp': holoscope_arp, 'exclude': holoscope_exclude,
+      'management': holoscope_management, 'resolvers': holoscope_resolvers, 'protected': holoscope_protected,
+      'control': {'controller': control_controller, 'endpoint': control_endpoint, 'ports': [control_ssh_port]}}
+     | combine(holoscope_settings, recursive=True) }}

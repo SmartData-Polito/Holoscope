@@ -1,0 +1,53 @@
+# The rules of the machine, also at boot. Changed rules stay only if a new connection still works, see the role "undo".
+- name: Create the directory
+  ansible.builtin.file: {path: /etc/holoscope, state: directory, mode: "0755"}
+
+- name: Read the connection of this playbook
+  ansible.builtin.command: printenv SSH_CONNECTION
+  become: false
+  register: rules_connection
+  changed_when: false
+  check_mode: false
+
+- name: Prepare the rules of a sensor
+  ansible.builtin.include_tasks: sensor.yml
+  when: inventory_hostname in groups['sensors']
+
+- name: Prepare the rules of the controller
+  ansible.builtin.include_tasks: controller.yml
+  when: inventory_hostname in groups['controller']
+
+- name: Install the service
+  ansible.builtin.copy: {src: holoscope-rules.service, dest: /etc/systemd/system/holoscope-rules.service, mode: "0644"}
+
+# The rules at boot decide, not the prepared file: an interrupted run leaves a prepared file that was never tested.
+- name: Compare the prepared rules with the rules at boot
+  ansible.builtin.command: cmp -s /etc/holoscope/rules.new /etc/holoscope/rules.nft
+  register: rules_content
+  changed_when: rules_content.rc != 0
+  failed_when: false
+  check_mode: false
+
+- name: Protect the access during the change
+  ansible.builtin.command: holoscope-undo arm
+  when: rules_content is changed
+  changed_when: true
+
+# A stop of the nftables service clears all rules, also at the next shutdown. The rules of Holoscope are loaded after it.
+- name: Turn off the nftables service
+  ansible.builtin.systemd_service: {name: nftables, state: stopped, enabled: false}
+  register: rules_service
+
+- name: Use the rules at boot
+  ansible.builtin.copy: {src: /etc/holoscope/rules.new, dest: /etc/holoscope/rules.nft, remote_src: true, mode: "0644"}
+
+- name: Start the service
+  ansible.builtin.systemd_service: {name: holoscope-rules, state: started, enabled: true, daemon_reload: true}
+
+- name: Load the rules
+  ansible.builtin.systemd_service: {name: holoscope-rules, state: reloaded}
+  when: rules_content is changed or rules_service is changed
+
+- name: Test a new connection
+  ansible.builtin.include_tasks: ../../undo/tasks/confirm.yml
+  when: rules_content is changed

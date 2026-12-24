@@ -1,0 +1,6 @@
+platform_helm_url: "https://get.helm.sh/helm-{{ helm_version }}-linux-amd64.tar.gz"
+platform_images: "{{ lookup('ansible.builtin.file', playbook_dir + '/chart/images.yaml') | from_yaml }}"  # written by a release
+# {NAME: DIRECTORY}: files for honeypots, such as a persona of WordPress. They become a Secret in the namespace of each sensor.
+platform_contents: {}
+# Highest limits of the container of a honeypot. The cluster refuses a honeypot above them.
+platform_honeypot_limits: {cpu: "2", memory: 1Gi, ephemeral-storage: 1Gi}

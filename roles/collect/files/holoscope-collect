@@ -1,0 +1,265 @@
+#!/usr/bin/env python3
+"""Fetch the finished recordings, logs and captured files of all sensors over the control network.
+
+Usage: holoscope-collect [CONFIG]      default: /etc/holoscope/collect.json
+
+  {"directory": "/srv/holoscope", "key": "/etc/holoscope/collect.key",
+   "sensors": {"NAME": {"address": "ADDRESS", "site": "SITE", "port": 22}}}
+
+A file is stored as raw/KIND/site=SITE/sensor=NAME/date=YYYY-MM-DD/FILE after its SHA-256 matches the one of the sensor.
+The sensor then compares the checksum again and deletes the file. An interrupted transfer continues at the same
+position. The program writes the result of each sensor to state/NAME.json and ends with an error if a sensor or a file
+failed.
+
+The program treats the data of a sensor as untrusted: it checks names and sizes, and stops a transfer that exceeds the
+announced size. A file has at most 5 GiB, the size of one upload. One sensor cannot stop the others: its round ends
+after "round_seconds" (default 1800). Its files use at most "sensor_percent" (default 25) of the disk, where a file
+counts as 4096 bytes or more, and their number is at most "sensor_files" (default 250000). The program pauses when less
+than "reserve_percent" (default 10) of the disk is free.
+"""
+import concurrent.futures
+import contextlib
+import datetime
+import glob
+import hashlib
+import io
+import json
+import os
+import re
+import select
+import shutil
+import subprocess
+import sys
+import time
+
+DATE = r"(?P<year>\d{4})(?P<month>\d\d)(?P<day>\d\d)"
+# Names at the sensor, and the kind of each in the storage. The group "file" is the name there.
+NAMES = [(rf"packets/(?P<file>traffic-{DATE}[\w.-]*)", "packets"),
+         (rf"packets/(?P<file>dropped-{DATE}[\w.-]*)", "dropped"),
+         (rf"packets/(?P<file>connections-{DATE}T[\w-]*\.jsonl)", "logs"),
+         (rf"logs/(?P<file>[a-z0-9][a-z0-9-]*-{DATE}T[\w-]*\.jsonl)", "logs"),
+         (rf"files/{DATE}-(?P<file>[0-9a-f]{{64}})", "files"),
+         (rf"events-(?P<source>agent|capture|logs)/(?P<file>{DATE}[\w.-]*)", "events")]
+LARGEST = 5 << 30  # bytes of one file, which the upload sends in one request
+SMALLEST = 4096    # bytes that a shorter file counts in the share of its sensor
+LIST = 8 << 20     # bytes of the list of files that one round reads. The next round continues with the rest.
+SILENCE = 300      # seconds without data that end a request
+PROBLEMS = 20      # problems of a round that are kept
+MESSAGE = 300      # characters of one problem that are kept
+
+
+class CollectError(Exception):
+    pass
+
+
+def place(site, sensor, name):
+    """Return the path of a file in the storage. The names come from a sensor, which may have been taken over."""
+    for pattern, kind in NAMES:
+        if (found := re.fullmatch(pattern, name, re.ASCII)) and not name.endswith(".partial"):
+            source = f"{found['source']}-" if kind == "events" else ""
+            with contextlib.suppress(ValueError):  # a day that no calendar has
+                date = datetime.date(int(found["year"]), int(found["month"]), int(found["day"])).isoformat()
+                return f"raw/{kind}/site={site}/sensor={sensor}/date={date}/{source}{found['file']}"
+    raise CollectError(f"unexpected name: {name[:100]!r}")
+
+
+def brief(error):
+    """Return the text of a problem. It can quote data of the sensor, so its length has a limit."""
+    text = str(error) if isinstance(error, CollectError) else f"{type(error).__name__}: {error}"
+    return text[:MESSAGE]
+
+
+def digest(path):
+    with open(path, "rb") as f:
+        return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def sync(path):
+    descriptor = os.open(path, os.O_RDONLY)
+    os.fsync(descriptor)
+    os.close(descriptor)
+
+
+class Sensor:
+    def __init__(self, name, address, site, config, port=22):
+        for value in (name, site):
+            if not re.fullmatch(r"[a-z0-9-]+", value):
+                raise CollectError(f"invalid name of a sensor or a site: {value!r}")
+        self.site = site
+        self.name, self.directory, self.reserve = name, config["directory"], config.get("reserve_percent", 10)
+        self.share, self.seconds = config.get("sensor_percent", 25), config.get("round_seconds", 1800)
+        self.most = config.get("sensor_files", 250000)
+        self.end, self.used, self.files, self.partial = time.monotonic() + self.seconds, 0, 0, set()
+        self.ssh = config.get("ssh") or [
+            "ssh", "-i", config["key"], "-o", "BatchMode=yes", "-o", "IdentitiesOnly=yes", "-o", "ConnectTimeout=15",
+            "-o", "ServerAliveInterval=15", "-o", "ServerAliveCountMax=4", "-o", "StrictHostKeyChecking=accept-new",
+            "-o", f"UserKnownHostsFile={self.directory}/state/known_hosts",
+            # All requests of a round use one connection. systemd ends it with the service.
+            "-o", "ControlMaster=auto", "-o", "ControlPath=/tmp/holoscope-collect-%C", "-o", "ControlPersist=30",
+            "-p", str(int(port)), f"holoscope-capture@{address}"]
+        self.state_path = os.path.join(self.directory, "state", f"{name}.json")
+
+    def ask(self, *request, output=None, limit=4096):
+        """Send one request. Return the answer up to the limit, or write it to a file. A file longer than the limit is an error."""
+        answer, errors = [], b""
+        with subprocess.Popen([*self.ssh, " ".join(request)], stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                              stdin=subprocess.DEVNULL) as p:
+            streams, silent = [p.stdout, p.stderr], time.monotonic() + SILENCE
+            try:
+                while p.stdout in streams:
+                    # Only the answer counts as data. A sensor that sends nothing, or too slowly, does not hold the others.
+                    wait = min(silent, self.end) - time.monotonic()
+                    ready = select.select(streams, [], [], wait)[0] if wait > 0 else []
+                    if not ready:
+                        raise CollectError(f"{request[0]}: no data for {SILENCE} s, or the round took more than {self.seconds} s")
+                    for stream in ready:
+                        block = os.read(stream.fileno(), 1 << 20)
+                        if not block:
+                            streams.remove(stream)
+                        elif stream is p.stderr:
+                            errors = (errors + block)[-2000:]
+                        else:
+                            silent, limit = time.monotonic() + SILENCE, limit - len(block)
+                            if limit < 0 and not output:
+                                return b"".join([*answer, block[:limit]])
+                            if limit < 0:
+                                raise CollectError(f"{request[0]}: the answer is longer than announced")
+                            (output.write if output else answer.append)(block)
+                p.wait(timeout=30)
+                if p.stderr in streams and select.select([p.stderr], [], [], 0)[0]:
+                    errors = (errors + os.read(p.stderr.fileno(), 1 << 20))[-2000:]
+            except subprocess.TimeoutExpired:
+                raise CollectError(f"{request[0]}: the connection does not end") from None
+            finally:
+                p.kill()
+        if p.returncode:
+            raise CollectError(f"{request[0]}: {errors.decode('utf-8', 'replace').strip()[-250:] or p.returncode}")
+        return b"".join(answer)
+
+    def measure(self):
+        """Count the bytes and the files of this sensor in the storage of the controller, and find its unfinished transfers."""
+        self.used, self.files, self.partial = 0, 0, set()
+        for top in glob.glob(f"{self.directory}/raw/*/site=*/sensor={self.name}"):
+            for folder, _, names in os.walk(top):
+                for name in names:
+                    with contextlib.suppress(FileNotFoundError):  # the upload deletes files at any time
+                        self.used += max(os.path.getsize(os.path.join(folder, name)), SMALLEST)
+                        self.files += 1
+                        if name.endswith(".partial"):
+                            self.partial.add(os.path.join(folder, name))
+
+    def fetch(self, name, size):
+        """Store one file and let the sensor confirm it. Return the number of bytes that were transferred."""
+        target = os.path.join(self.directory, place(self.site, self.name, name))
+        partial, transferred = target + ".partial", 0
+        self.partial.discard(partial)  # the sensor offers the file
+        if not isinstance(size, int) or not 0 <= size <= LARGEST:
+            raise CollectError(f"{name}: unexpected size {repr(size)[:40]}")
+        expected = self.ask("hash", name).decode("ascii", "replace").strip()
+        if name.startswith("files/") and not name.endswith(f"-{expected}"):
+            raise CollectError(f"{name}: the name is not the checksum of the content")
+        if not os.path.exists(target):
+            begun = os.path.getsize(partial) if os.path.exists(partial) else None
+            needed = max(size, SMALLEST) if begun is None else max(size - begun, 0)
+            usage = shutil.disk_usage(self.directory)
+            if usage.free - size < usage.total * self.reserve / 100:
+                raise CollectError(f"{name}: less than {self.reserve} % of the storage would remain free")
+            if self.used + needed > usage.total * self.share / 100:
+                raise CollectError(f"{name}: the files of this sensor would use more than {self.share} % of the storage")
+            if begun is None and self.files >= self.most:
+                raise CollectError(f"{name}: this sensor would have more than {self.most} files in the storage")
+            # The announced size counts before the transfer. Transfers that end early stay within the share.
+            self.used, self.files = self.used + needed, self.files + (begun is None)
+            os.makedirs(os.path.dirname(target), exist_ok=True)
+            with open(partial, "ab") as f:
+                offset = f.tell()
+                if offset < size:
+                    self.ask("get", name, str(offset), output=f, limit=size - offset)
+                f.flush()
+                os.fsync(f.fileno())
+                transferred = f.tell() - offset
+            # The checksum of a file that has another size is not calculated.
+            if offset + transferred != size or digest(partial) != expected:
+                if offset + transferred >= size:
+                    os.remove(partial)  # the next round begins again
+                raise CollectError(f"{name}: the transfer is not complete or not correct")
+            os.rename(partial, target)
+            sync(os.path.dirname(target))
+        elif digest(target) != expected:
+            raise CollectError(f"{name}: the storage has another file with this name, which is kept")
+        self.ask("done", name, expected)
+        return transferred
+
+    def collect(self):
+        """Run one round and write its result. A failure of any kind is a problem of this sensor, and the others continue."""
+        state, count, size, problems, known, complete = {"last_success": None, "known": {}}, 0, 0, [], {}, False
+        try:
+            with open(self.state_path, encoding="utf-8") as f:
+                former = json.load(f)
+            state = {"last_success": former["last_success"], "known": dict(former["known"])}
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, KeyError, TypeError, RecursionError):
+            problems.append("the state of the last round is not readable, and this round replaces it")
+        try:
+            self.end = time.monotonic() + self.seconds
+            self.measure()
+            offered = self.ask("list", limit=LIST)
+            complete = len(offered) < LIST
+            if not complete:
+                offered = offered.rpartition(b"\n")[0]  # the complete lines. The next round continues with the rest.
+            for line in io.BytesIO(offered):  # one after the other: the objects of a long list need much memory
+                if time.monotonic() > self.end:
+                    problems.append(f"the round took more than {self.seconds} s, the next one continues")
+                    complete = False
+                    break
+                try:
+                    o = json.loads(line)
+                    name, length = str(o.get("name")), o.get("bytes")
+                except (ValueError, AttributeError, RecursionError):
+                    problems[PROBLEMS:] = ["the list has a line that describes no file"]
+                    continue
+                if name in state["known"] and state["known"][name] == length:  # confirmed, and the sensor has kept the file
+                    known[name] = length
+                    continue
+                try:
+                    size += self.fetch(name, length)
+                    count += 1
+                    if name.startswith("events"):
+                        known[name] = length
+                except Exception as e:  # the next file follows
+                    problems[PROBLEMS:] = [brief(e)]
+            for path in self.partial if complete else ():  # unfinished transfers of files that the sensor does not offer
+                with contextlib.suppress(FileNotFoundError):
+                    os.remove(path)
+        except Exception as e:
+            problems[PROBLEMS:] = [brief(e)]
+        now = time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime())
+        # A round that has read the whole list has all confirmed files that the sensor still keeps. Another round adds to the former ones.
+        state = {"last_success": state["last_success"] if problems else now, "last_attempt": now, "files": count, "bytes": size,
+                 "problems": problems, "known": known if complete else {**state["known"], **known}}
+        try:
+            with open(self.state_path + ".new", "w", encoding="utf-8") as f:
+                json.dump(state, f, indent=1)
+            os.replace(self.state_path + ".new", self.state_path)
+        except OSError as e:
+            state["problems"] = [*problems, brief(e)]
+        print(json.dumps({"sensor": self.name, **{k: v for k, v in state.items() if k != "known"}}), flush=True)
+        return not state["problems"]
+
+
+def main():
+    if sys.argv[1:2] in (["-h"], ["--help"]):
+        print(__doc__.strip())
+        return
+    with open(sys.argv[1] if len(sys.argv) > 1 else "/etc/holoscope/collect.json", encoding="utf-8") as f:
+        config = json.load(f)
+    os.makedirs(os.path.join(config["directory"], "state"), exist_ok=True)
+    sensors = [Sensor(name, s["address"], s["site"], config, s.get("port", 22)) for name, s in config["sensors"].items()]
+    with concurrent.futures.ThreadPoolExecutor(8) as pool:
+        good = list(pool.map(Sensor.collect, sensors))
+    sys.exit(not all(good))
+
+
+if __name__ == "__main__":
+    main()

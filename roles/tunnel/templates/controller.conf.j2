@@ -1,0 +1,13 @@
+[Interface]
+Address = {{ control_address }}
+ListenPort = {{ control_port }}
+PostUp = wg set %i private-key /etc/wireguard/control0.key
+{% for sensor in groups['sensors'] | default([]) | sort %}
+{% if (keys + '/' + sensor + '.pub') is exists %}
+
+# {{ sensor }}
+[Peer]
+PublicKey = {{ lookup('ansible.builtin.file', keys + '/' + sensor + '.pub') }}
+AllowedIPs = {{ hostvars[sensor].control_address }}
+{% endif %}
+{% endfor %}

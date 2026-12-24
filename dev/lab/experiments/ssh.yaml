@@ -1,0 +1,7 @@
+# Cowrie on both sensors, with outbound access for the programs that attackers fetch.
+honeypot: cowrie
+sensors:
+  sensor-1: [203.0.113.64/27]
+  sensor-2: [198.51.100.104/29]
+brakes:
+  outbound: {enabled: true, receivedPerConnection: 16Mi}

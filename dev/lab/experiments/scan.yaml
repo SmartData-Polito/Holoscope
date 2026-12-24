@@ -1,0 +1,4 @@
+honeypot: responder
+sensors:
+  sensor-1: [203.0.113.96/28]
+  sensor-2: [198.51.100.64/28]

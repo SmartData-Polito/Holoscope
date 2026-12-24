@@ -1,0 +1,5 @@
+apiVersion: v2
+name: experiment
+description: Runs an experiment on the sensors of a Holoscope cluster
+type: application
+version: 2.0.0

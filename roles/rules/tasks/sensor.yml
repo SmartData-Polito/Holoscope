@@ -1,0 +1,64 @@
+- name: Check that the capture interface exists
+  ansible.builtin.assert:
+    that: holoscope_interface in ansible_facts.interfaces
+    fail_msg: "holoscope_interface is not an interface of this machine: {{ ansible_facts.interfaces | join(', ') }}"
+    quiet: true
+
+- name: Create the directories
+  ansible.builtin.file: {path: "{{ item }}", state: directory, mode: "0755"}
+  loop: [/usr/local/lib/holoscope/holoscope, /var/lib/holoscope]
+
+- name: Install the program
+  ansible.builtin.copy: {src: "{{ item }}", dest: /usr/local/lib/holoscope/holoscope/, mode: "0644"}
+  with_fileglob: "{{ playbook_dir }}/sensor/holoscope/*.py"
+
+- name: Install the command
+  ansible.builtin.copy: {src: holoscope, dest: /usr/local/sbin/holoscope, mode: "0755"}
+
+- name: Install the configuration
+  ansible.builtin.copy:
+    content: "{{ rules_sensor | to_nice_json }}\n"
+    dest: /etc/holoscope/sensor.json
+    mode: "0644"
+    validate: /usr/local/sbin/holoscope --config %s filter
+
+- name: Stop if the rules would refuse this connection
+  ansible.builtin.command: holoscope admits "{{ rules_connection.stdout }}"
+  changed_when: false
+  check_mode: false
+
+- name: Load the modules of the kernel at boot
+  ansible.builtin.copy: {content: "nf_conntrack\nbr_netfilter\n", dest: /etc/modules-load.d/holoscope.conf, mode: "0644"}
+  register: rules_modules
+
+- name: Load the modules of the kernel now
+  ansible.builtin.command: modprobe -a nf_conntrack br_netfilter
+  when: rules_modules is changed
+  changed_when: true
+
+- name: Set the parameters of the kernel
+  ansible.builtin.copy:
+    dest: /etc/sysctl.d/90-holoscope.conf
+    mode: "0644"
+    content: |
+      # Packets between two honeypots pass the rules, which record them
+      net.bridge.bridge-nf-call-iptables = 1
+      # Bytes of each connection
+      net.netfilter.nf_conntrack_acct = 1
+      # No connection without a handshake
+      net.netfilter.nf_conntrack_tcp_loose = 0
+      net.netfilter.nf_conntrack_max = {{ holoscope_max_connections }}
+  register: rules_sysctl
+
+- name: Load the parameters of the kernel
+  ansible.builtin.command: sysctl -p /etc/sysctl.d/90-holoscope.conf
+  changed_when: rules_sysctl is changed  # always loaded: another program can have changed a value
+
+- name: Generate the rules
+  ansible.builtin.command: holoscope rules
+  register: rules_generated
+  changed_when: false
+  check_mode: false
+
+- name: Prepare the rules
+  ansible.builtin.copy: {content: "{{ rules_generated.stdout }}\n", dest: /etc/holoscope/rules.new, mode: "0644", validate: nft -c -f %s}

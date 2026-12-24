@@ -1,0 +1,36 @@
+name: Tools
+description: Install Python, Ansible and Helm in fixed versions, and prepare KVM for the lab
+inputs:
+  lab:
+    description: "true for jobs that start virtual machines"
+    default: "false"
+runs:
+  using: composite
+  steps:
+    - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0  # v7.1.0
+      with: {python-version: "3.14"}
+    - name: Install Ansible
+      shell: bash
+      run: |
+        pip install --quiet --disable-pip-version-check --require-hashes --only-binary :all: \
+          -r "$GITHUB_ACTION_PATH/requirements.txt"
+    - name: Install Helm
+      shell: bash
+      env:
+        VERSION: v3.22.2
+        SHA256: ceb5ab7ba9f8e973a79c23fe68b5932dbf4f943cb2de0679aaf54e68794a9ffd
+      run: |
+        cd "$RUNNER_TEMP"
+        curl -fsSL --retry 3 -o helm.tar.gz "https://get.helm.sh/helm-$VERSION-linux-amd64.tar.gz"
+        echo "$SHA256  helm.tar.gz" | sha256sum --check --quiet
+        mkdir -p tools
+        tar -xzf helm.tar.gz -C tools --strip-components=1 linux-amd64/helm
+        echo "$RUNNER_TEMP/tools" >> "$GITHUB_PATH"
+    - name: Install QEMU and open /dev/kvm
+      if: inputs.lab == 'true'
+      shell: bash
+      run: |
+        sudo apt-get update -q
+        sudo apt-get install -q -y --no-install-recommends qemu-system-x86 qemu-utils xorriso zstd
+        sudo chmod 0666 /dev/kvm
+        free -g; df -h "$GITHUB_WORKSPACE"

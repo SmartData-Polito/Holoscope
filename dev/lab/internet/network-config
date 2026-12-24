@@ -1,0 +1,28 @@
+# The networks on lo are local as a whole. 192.0.2.0/24 are clients of the honeypots. 192.88.99.0/24 are servers that
+# attackers use, a public range without a user (RFC 7526).
+version: 2
+ethernets:
+  lo:
+    match: {name: lo}
+    addresses: [192.0.2.1/24, 192.88.99.1/24]
+  mgmt:
+    match: {macaddress: "52:54:00:00:01:01"}
+    set-name: mgmt
+    dhcp4: true
+  site1:
+    match: {macaddress: "52:54:00:00:02:01"}
+    set-name: site1
+    addresses: [198.18.3.1/24]
+    optional: true
+    routes:
+      - {to: 203.0.113.0/24, via: 198.18.3.2}
+  site2:
+    match: {macaddress: "52:54:00:00:02:21"}
+    set-name: site2
+    addresses: [198.51.100.1/24]
+    optional: true
+  ctl:
+    match: {macaddress: "52:54:00:00:02:11"}
+    set-name: ctl
+    addresses: [198.18.1.1/24]
+    optional: true

@@ -1,0 +1,149 @@
+{
+  "$schema": "http://json-schema.org/draft-07/schema#",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["honeypot", "sensors", "brakes"],
+  "properties": {
+    "global": {"type": "object"},
+    "honeypot": {"$ref": "#/definitions/name", "description": "Name of the definition in chart/honeypots"},
+    "sensors": {
+      "description": "Captured addresses that the honeypot answers on each sensor: 203.0.113.0/28, 203.0.113.40 or 203.0.113.50-203.0.113.60",
+      "type": "object",
+      "minProperties": 1,
+      "propertyNames": {"$ref": "#/definitions/name"},
+      "additionalProperties": {"type": "array", "minItems": 1, "uniqueItems": true, "items": {"$ref": "#/definitions/addresses"}}
+    },
+    "settings": {
+      "description": "Changes to the definition of the honeypot",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "image": {"$ref": "#/definitions/image"},
+        "args": {"$ref": "#/definitions/args"},
+        "env": {"$ref": "#/definitions/env"},
+        "files": {"$ref": "#/definitions/files"},
+        "content": {"$ref": "#/definitions/name", "description": "Secret with the content that the honeypot needs, for example a recorded site"},
+        "writable": {"$ref": "#/definitions/writable"},
+        "collect": {"$ref": "#/definitions/collect"},
+        "check": {"$ref": "#/definitions/check"},
+        "resources": {"$ref": "#/definitions/resources"}
+      }
+    },
+    "brakes": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["client", "network", "honeypot", "outbound", "closure"],
+      "properties": {
+        "client": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["newPerMinute", "concurrent", "bytesPerHour", "udpAnswersPerMinute"],
+          "properties": {
+            "newPerMinute": {"$ref": "#/definitions/count"},
+            "concurrent": {"$ref": "#/definitions/count"},
+            "bytesPerHour": {"$ref": "#/definitions/bytes"},
+            "udpAnswersPerMinute": {"$ref": "#/definitions/count"}
+          }
+        },
+        "network": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["newPerMinute"],
+          "properties": {"newPerMinute": {"$ref": "#/definitions/count"}}
+        },
+        "honeypot": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["concurrent", "bytesPerSecond", "receivedPerHour"],
+          "properties": {
+            "concurrent": {"$ref": "#/definitions/count"},
+            "bytesPerSecond": {"$ref": "#/definitions/bytes"},
+            "receivedPerHour": {"$ref": "#/definitions/bytes"}
+          }
+        },
+        "outbound": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["enabled", "newPerMinute", "concurrent", "destinationsPerHour", "newPerDestinationPerMinute", "bytesPerConnection",
+                       "bytesPerHour", "receivedPerConnection", "packetsPerSecond", "longestConnection", "dnsPerMinute", "blockedPorts", "expiresAfter"],
+          "properties": {
+            "enabled": {"type": "boolean"},
+            "newPerMinute": {"$ref": "#/definitions/count"},
+            "concurrent": {"$ref": "#/definitions/count"},
+            "destinationsPerHour": {"$ref": "#/definitions/count"},
+            "newPerDestinationPerMinute": {"$ref": "#/definitions/count"},
+            "bytesPerConnection": {"$ref": "#/definitions/bytes"},
+            "bytesPerHour": {"$ref": "#/definitions/bytes"},
+            "receivedPerConnection": {"$ref": "#/definitions/bytes"},
+            "packetsPerSecond": {"$ref": "#/definitions/count"},
+            "longestConnection": {"$ref": "#/definitions/duration"},
+            "dnsPerMinute": {"$ref": "#/definitions/count"},
+            "blockedPorts": {"type": "array", "uniqueItems": true, "items": {"type": "integer", "minimum": 1, "maximum": 65535}},
+            "expiresAfter": {"$ref": "#/definitions/duration"}
+          }
+        },
+        "closure": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["refusedPerMinute", "first", "longest"],
+          "properties": {
+            "refusedPerMinute": {"$ref": "#/definitions/count"},
+            "first": {"$ref": "#/definitions/duration"},
+            "longest": {"$ref": "#/definitions/duration"}
+          }
+        }
+      }
+    }
+  },
+  "definitions": {
+    "name": {"type": "string", "pattern": "^[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?$"},
+    "path": {"type": "string", "pattern": "^/[A-Za-z0-9._/-]*$"},
+    "image": {"description": "Image with its digest", "type": "string", "pattern": "@sha256:[0-9a-f]{64}$"},
+    "addresses": {"type": "string", "pattern": "^[0-9]{1,3}([.][0-9]{1,3}){3}(/[0-9]{1,2}|-[0-9]{1,3}([.][0-9]{1,3}){3})?$"},
+    "count": {"type": "integer", "minimum": 1},
+    "bytes": {"type": "string", "pattern": "^[1-9][0-9]*(Ki|Mi|Gi)$"},
+    "duration": {"type": "string", "pattern": "^[1-9][0-9]*[smh]$"},
+    "args": {"type": "array", "items": {"type": "string"}},
+    "env": {"type": "object", "propertyNames": {"pattern": "^[A-Za-z_][A-Za-z0-9_]*$"}, "additionalProperties": {"type": "string"}},
+    "files": {
+      "description": "Files mounted read-only: {DIRECTORY: {NAME: CONTENT}}",
+      "type": "object",
+      "propertyNames": {"$ref": "#/definitions/path"},
+      "additionalProperties": {"type": "object", "additionalProperties": {"type": "string"}}
+    },
+    "writable": {
+      "description": "Directories in memory, lost at a restart: {DIRECTORY: SIZE}",
+      "type": "object",
+      "propertyNames": {"$ref": "#/definitions/path"},
+      "additionalProperties": {"$ref": "#/definitions/bytes"}
+    },
+    "collect": {
+      "description": "Data that the sensor records and the controller stores. A source has a name of lower case letters and digits",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "output": {"$ref": "#/definitions/source", "description": "Name for the output of the container"},
+        "logs": {"$ref": "#/definitions/sources", "description": "Log files, one record on each line: {NAME: PATH}"},
+        "files": {"$ref": "#/definitions/sources", "description": "Directories with files: {NAME: PATH}"}
+      }
+    },
+    "check": {
+      "description": "Check that the sensor runs inside the pod, and restarts the honeypot after three failures",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "command": {"type": "array", "minItems": 1, "items": {"type": "string"}, "description": "Program and arguments. It ends with 0 while the honeypot accepts connections"},
+        "start": {"type": "integer", "minimum": 5, "maximum": 900, "description": "Seconds that the honeypot has to pass its first check. Default 60"}
+      }
+    },
+    "resources": {
+      "description": "Requests and limits of the container, as text: {limits: {memory: 256Mi}}",
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {"requests": {"$ref": "#/definitions/quantities"}, "limits": {"$ref": "#/definitions/quantities"}}
+    },
+    "quantities": {"type": "object", "additionalProperties": {"type": "string"}},
+    "source": {"type": "string", "pattern": "^[a-z0-9]{1,20}$"},
+    "sources": {"type": "object", "propertyNames": {"$ref": "#/definitions/source"}, "additionalProperties": {"$ref": "#/definitions/path"}}
+  }
+}

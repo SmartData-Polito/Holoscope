@@ -1,0 +1,261 @@
+# Objects of the platform. K3s applies this file, and removes objects that are no longer in it.
+apiVersion: node.k8s.io/v1
+kind: RuntimeClass
+metadata:
+  name: gvisor
+handler: runsc
+---
+# Agents and collection of the logs. The honeypots are in the namespaces of the sensors.
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: holoscope
+  labels:
+    pod-security.kubernetes.io/enforce: privileged
+---
+# Pod Security has no rule for the runtime class: without this policy a pod could run outside gVisor by mistake.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: honeypots-in-gvisor
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - {apiGroups: [""], apiVersions: [v1], operations: [CREATE, UPDATE], resources: [pods]}
+  validations:
+    - expression: object.spec.?runtimeClassName.orValue("") == "gvisor"
+      message: honeypots run in gVisor
+    # A pod can also ask for a token with a volume.
+    - expression: >-
+        object.spec.?automountServiceAccountToken.orValue(true) == false
+        && object.spec.?volumes.orValue([]).all(v, !has(v.projected) || v.projected.?sources.orValue([]).all(s, !has(s.serviceAccountToken)))
+      message: honeypots have no token of the cluster
+    # A kubelet may create pods that stand for its static ones. A sensor could place one among the honeypots of another.
+    - expression: '!request.userInfo.username.startsWith("system:node:")'
+      message: a sensor creates no honeypot
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: honeypots-in-gvisor
+spec:
+  policyName: honeypots-in-gvisor
+  validationActions: [Deny]
+  matchResources:
+    namespaceSelector:
+      matchExpressions: [{key: holoscope.io/sensor, operator: Exists}]
+---
+# A machine that has a valid token still needs the name of a sensor of the inventory.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: known-sensors
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - {apiGroups: [""], apiVersions: [v1], operations: [CREATE], resources: [nodes]}
+  validations:
+    - expression: object.metadata.name in {{ groups['sensors'] | default([]) | sort | to_json }}
+      message: no sensor of the inventory has this name
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: known-sensors
+spec:
+  policyName: known-sensors
+  validationActions: [Deny]
+---
+# All sensors share the account system:k3s-controller, which writes the network settings of its node and reports that its
+# network works. Without this policy a sensor could report another one as failed, and it would get no new honeypots. With
+# an owner that does not exist, the cluster would delete the other sensor and its pods.
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicy
+metadata:
+  name: state-of-the-sensors
+spec:
+  failurePolicy: Fail
+  matchConstraints:
+    resourceRules:
+      - {apiGroups: [""], apiVersions: [v1], operations: [UPDATE], resources: [nodes/status]}
+  matchConditions:
+    - name: shared-account
+      expression: request.userInfo.username == "system:k3s-controller"
+  validations:
+    - expression: >-
+        object.status.conditions.filter(c, c.type != "NetworkUnavailable") == oldObject.status.conditions.filter(c, c.type != "NetworkUnavailable")
+        && object.status.conditions.all(c, c.type != "NetworkUnavailable" || c.status == "False")
+        && object.status.addresses == oldObject.status.addresses && object.status.daemonEndpoints == oldObject.status.daemonEndpoints
+        && object.status.capacity == oldObject.status.capacity && object.status.allocatable == oldObject.status.allocatable
+        && object.metadata.labels == oldObject.metadata.labels
+      message: only a sensor itself reports its state
+    # The network settings are the annotations of flannel. All other annotations keep their value.
+    - expression: >-
+        object.metadata.?ownerReferences.orValue([]) == oldObject.metadata.?ownerReferences.orValue([])
+        && object.metadata.?finalizers.orValue([]) == oldObject.metadata.?finalizers.orValue([])
+        && object.metadata.?annotations.orValue({}).all(k, k.startsWith("flannel.alpha.coreos.com/")
+        || (k in oldObject.metadata.?annotations.orValue({}) && object.metadata.annotations[k] == oldObject.metadata.annotations[k]))
+        && oldObject.metadata.?annotations.orValue({}).all(k, k.startsWith("flannel.alpha.coreos.com/")
+        || k in object.metadata.?annotations.orValue({}))
+      message: this account changes the network settings of a sensor only
+---
+apiVersion: admissionregistration.k8s.io/v1
+kind: ValidatingAdmissionPolicyBinding
+metadata:
+  name: state-of-the-sensors
+spec:
+  policyName: state-of-the-sensors
+  validationActions: [Deny]
+---
+# The collection of the logs has no account and no network: its pod belongs to no experiment.
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: logs
+  namespace: holoscope
+spec:
+  selector: {matchLabels: {app: logs}}
+  updateStrategy: {rollingUpdate: {maxUnavailable: "100%"}}
+  template:
+    metadata:
+      labels: {app: logs}
+    spec:
+      automountServiceAccountToken: false
+      enableServiceLinks: false
+      priorityClassName: system-node-critical
+      dnsPolicy: Default
+      containers:
+        - name: logs
+          image: {{ images.agent }}
+          args: [logs]
+          env: [{name: HOLOSCOPE_EVENTS, value: /var/lib/holoscope/logs/events}]
+          resources: {requests: {cpu: 50m, memory: 64Mi}, limits: {memory: 256Mi}}
+          # The check fails when the main loop of the program has ended no round for 3 minutes. The kubelet of the sensor
+          # runs it, also without the cluster, and restarts the container after three failures in a row.
+          livenessProbe:
+            exec: {command: [python3, -P, -m, holoscope.alive]}
+            initialDelaySeconds: 10
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 3
+          securityContext:
+            # The files belong to the users of the honeypots and to root. The group is the one of the export.
+            runAsUser: 0
+            runAsGroup: {{ capture_user }}
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL], add: [DAC_OVERRIDE, FOWNER]}
+            seccompProfile: {type: RuntimeDefault}
+          volumeMounts:
+            - {name: configuration, mountPath: /etc/holoscope, readOnly: true}
+            - {name: agent, mountPath: /var/lib/holoscope/agent, readOnly: true}
+            - {name: logs, mountPath: /var/lib/holoscope/logs}
+            - {name: output, mountPath: /var/log/pods, readOnly: true}
+            - {name: volumes, mountPath: /var/lib/kubelet/pods, mountPropagation: HostToContainer}
+            - {name: alive, mountPath: /run/holoscope}
+      volumes:
+        - {name: configuration, hostPath: {path: /etc/holoscope, type: Directory}}
+        - {name: agent, hostPath: {path: /var/lib/holoscope/agent, type: DirectoryOrCreate}}
+        - {name: logs, hostPath: {path: /var/lib/holoscope/logs, type: Directory}}
+        - {name: output, hostPath: {path: /var/log/pods, type: DirectoryOrCreate}}
+        - {name: volumes, hostPath: {path: /var/lib/kubelet/pods, type: Directory}}
+        - {name: alive, emptyDir: {medium: Memory, sizeLimit: 1Mi}}  # time of the last round, for the check
+{% for sensor in groups['sensors'] | default([]) | sort %}
+---
+# {{ sensor }}: its honeypots, and an agent that has access to this namespace only
+apiVersion: v1
+kind: Namespace
+metadata:
+  name: {{ sensor }}
+  labels:
+    holoscope.io/sensor: {{ sensor }}
+    pod-security.kubernetes.io/enforce: restricted
+---
+# The cluster refuses a honeypot whose container asks for more, whatever its definition and its experiment say.
+apiVersion: v1
+kind: LimitRange
+metadata:
+  name: honeypots
+  namespace: {{ sensor }}
+spec:
+  limits:
+    - type: Container
+      max: {{ platform_honeypot_limits | to_json }}
+---
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: agent-{{ sensor }}
+  namespace: holoscope
+automountServiceAccountToken: false
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: Role
+metadata:
+  name: agent
+  namespace: {{ sensor }}
+rules:
+  - {apiGroups: [""], resources: [pods], verbs: [list]}
+  - {apiGroups: [holoscope.io], resources: [experiments], verbs: [list]}
+  - {apiGroups: [holoscope.io], resources: [experiments/status], verbs: [patch]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: RoleBinding
+metadata:
+  name: agent
+  namespace: {{ sensor }}
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: Role, name: agent}
+subjects: [{kind: ServiceAccount, name: agent-{{ sensor }}, namespace: holoscope}]
+---
+apiVersion: apps/v1
+kind: DaemonSet
+metadata:
+  name: agent-{{ sensor }}
+  namespace: holoscope
+spec:
+  selector: {matchLabels: {app: agent, holoscope.io/sensor: {{ sensor }}}}
+  template:
+    metadata:
+      labels: {app: agent, holoscope.io/sensor: {{ sensor }}}
+    spec:
+      affinity:
+        nodeAffinity:
+          requiredDuringSchedulingIgnoredDuringExecution:
+            nodeSelectorTerms: [{matchFields: [{key: metadata.name, operator: In, values: [{{ sensor }}]}]}]
+      serviceAccountName: agent-{{ sensor }}
+      automountServiceAccountToken: true
+      enableServiceLinks: false
+      priorityClassName: system-node-critical
+      hostNetwork: true
+      dnsPolicy: Default
+      containers:
+        - name: agent
+          image: {{ images.agent }}
+          args: [agent]
+          env: [{name: HOLOSCOPE_SENSOR, value: {{ sensor }}}]
+          resources: {requests: {cpu: 50m, memory: 64Mi}, limits: {memory: 256Mi}}
+          # The check fails when the main loop of the program has ended no round for 3 minutes. The kubelet of the sensor
+          # runs it, also without the cluster, and restarts the container after three failures in a row.
+          livenessProbe:
+            exec: {command: [python3, -P, -m, holoscope.alive]}
+            initialDelaySeconds: 10
+            periodSeconds: 30
+            timeoutSeconds: 10
+            failureThreshold: 3
+          securityContext:
+            runAsUser: 0
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities: {drop: [ALL], add: [NET_ADMIN]}
+            seccompProfile: {type: RuntimeDefault}
+          volumeMounts:
+            - {name: configuration, mountPath: /etc/holoscope, readOnly: true}
+            - {name: state, mountPath: /var/lib/holoscope/agent}
+            - {name: alive, mountPath: /run/holoscope}
+      volumes:
+        - {name: configuration, hostPath: {path: /etc/holoscope, type: Directory}}
+        - {name: state, hostPath: {path: /var/lib/holoscope/agent, type: DirectoryOrCreate}}
+        - {name: alive, emptyDir: {medium: Memory, sizeLimit: 1Mi}}  # time of the last round, for the check
+{% endfor %}

@@ -1,0 +1,13 @@
+# The controller runs the API and no pod. Only what honeypots need is enabled.
+disable: [traefik, gateway-api-crd, servicelb, metrics-server, local-storage, coredns]
+disable-agent: true
+disable-kube-proxy: true  # the agent of Holoscope gives the addresses to the honeypots
+disable-cloud-controller: true
+disable-helm-controller: true
+secrets-encryption: true
+write-kubeconfig-mode: "0600"
+bind-address: {{ control_controller }}
+advertise-address: {{ control_controller }}
+node-ip: {{ control_controller }}
+kube-controller-manager-arg:
+  - terminated-pod-gc-threshold=10  # pods that the kubelet has stopped for a limit, see container-log-max-size

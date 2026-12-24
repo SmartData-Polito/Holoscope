@@ -1,0 +1,10 @@
+# Ends a change that "holoscope-undo arm" has begun. Without a new connection the former files return.
+- name: Close the connection
+  ansible.builtin.meta: reset_connection
+
+- name: Open a new connection
+  ansible.builtin.wait_for_connection: {timeout: 60}
+
+- name: Keep the change
+  ansible.builtin.command: holoscope-undo keep
+  changed_when: true

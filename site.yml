@@ -1,0 +1,68 @@
+# Install the controller and the sensors of an inventory:
+#
+#   ansible-playbook -i INVENTORY site.yml                             all machines
+#   ansible-playbook -i INVENTORY site.yml --limit CONTROLLER,SENSOR   a new sensor
+#
+# The firewall is active before K3s starts. A change of the firewall or of the tunnel is undone after 5 minutes if a new
+# connection fails.
+
+# This play runs before a machine is contacted. The files of the controller contain the addresses of the sensors.
+- name: Check the configuration of Ansible and the control network
+  hosts: all
+  gather_facts: false
+  tasks:
+    - name: Stop if the facts of a machine become variables
+      ansible.builtin.assert:
+        that: not lookup('ansible.builtin.config', 'INJECT_FACTS_AS_VARS')
+        fail_msg: "The configuration of Ansible needs inject_facts_as_vars = False, as in the ansible.cfg beside this playbook"
+        quiet: true
+      run_once: true
+
+    - name: Stop if the control network of a sensor is not valid
+      ansible.builtin.assert:
+        that:
+          - addresses | reject('match', pattern) | length == 0
+          - addresses | unique | length == addresses | length
+          - controller ~ '/32' not in addresses
+          - ports | select('integer') | select('>', 0) | select('<', 65536) | length == ports | length
+        fail_msg: >-
+          control_address of a sensor is ADDRESS/32, used by no other sensor and not by the controller ({{ controller }}),
+          and control_ssh_port is a port number. The inventory has {{ dict(sensors | zip(addresses | zip(ports))) }}
+        quiet: true
+      vars:
+        pattern: '^[0-9]{1,3}(\.[0-9]{1,3}){3}/32\Z'
+        sensors: "{{ groups['sensors'] | default([]) }}"
+        addresses: "{{ sensors | map('extract', hostvars) | map(attribute='control_address', default='') | map('string') }}"
+        ports: "{{ sensors | map('extract', hostvars) | map(attribute='control_ssh_port', default=22) }}"
+        controller: "{{ hostvars[groups['controller'][0]].control_address | split('/') | first }}"
+      run_once: true
+
+- name: Prepare all machines
+  hosts: all
+  become: true
+  roles: [settings, packages, undo]
+  tasks:
+    - name: Create the key of the tunnel
+      ansible.builtin.import_role: {name: tunnel, tasks_from: key}
+
+- name: Install the controller
+  hosts: controller
+  become: true
+  vars_files: [versions.yml]
+  vars: {k3s_mode: server}
+  roles:
+    - settings
+    - rules
+    - tunnel
+    - k3s
+    - platform
+    - collect
+    - {role: upload, when: upload_endpoint | default('') != ''}
+
+- name: Install the sensors
+  hosts: sensors
+  become: true
+  serial: 1
+  vars_files: [versions.yml]
+  vars: {k3s_mode: agent}
+  roles: [settings, rules, tunnel, recording, gvisor, k3s]

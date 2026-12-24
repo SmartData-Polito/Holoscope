@@ -1,0 +1,6 @@
+[Unit]
+Description=Restore the rules and the tunnel that gave access to this machine
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/holoscope-undo restore

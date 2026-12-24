@@ -1,0 +1,73 @@
+- name: Create the version directory
+  ansible.builtin.file: {path: "/opt/holoscope/k3s-{{ k3s_version }}", state: directory, mode: "0755"}
+
+- name: Download K3s
+  ansible.builtin.get_url:
+    url: "{{ k3s_url }}"
+    dest: "/opt/holoscope/k3s-{{ k3s_version }}/k3s"
+    checksum: "sha256:{{ k3s_sha256 }}"
+    mode: "0755"
+
+- name: Link this version
+  ansible.builtin.file: {src: "/opt/holoscope/k3s-{{ k3s_version }}/k3s", dest: /usr/local/bin/k3s, state: link, force: true}
+
+- name: Create the directory of the configuration
+  ansible.builtin.file: {path: /etc/rancher/k3s, state: directory, mode: "0700"}
+
+- name: Configure K3s
+  ansible.builtin.template: {src: "{{ k3s_mode }}.yaml.j2", dest: /etc/rancher/k3s/config.yaml, mode: "0600"}
+
+# A token admits a sensor at its first start. The play deletes it afterwards, also when the start fails.
+- name: Start K3s and admit a sensor
+  block:
+    - name: Prepare a sensor
+      ansible.builtin.include_tasks: agent.yml
+      when: k3s_mode == 'agent'
+
+    - name: Install the service
+      ansible.builtin.template: {src: k3s.service.j2, dest: /etc/systemd/system/k3s.service, mode: "0644"}
+
+    - name: Start K3s
+      ansible.builtin.systemd_service: {name: k3s, state: started, enabled: true, daemon_reload: true}
+
+    # The times of the files decide, not the changes of this run: a former run can have ended after the change of a file.
+    - name: Look for files that are newer than the running service
+      ansible.builtin.shell: >-
+        find /etc/rancher/k3s /etc/systemd/system/k3s.service /usr/local/bin/k3s
+        {{ '/var/lib/rancher/k3s/agent/etc/containerd/config-v3.toml.tmpl' if k3s_mode == 'agent' else '' }}
+        -type f,l ! -name k3s.yaml -newermt "$(systemctl show --timestamp=unix -P ActiveEnterTimestamp k3s)"
+      register: k3s_files
+      changed_when: false
+
+    - name: Restart K3s with the newer files
+      ansible.builtin.systemd_service: {name: k3s, state: restarted}
+      when: k3s_files.stdout != ''
+
+    - name: Wait for the cluster
+      ansible.builtin.command: k3s kubectl get --raw /readyz
+      register: k3s_ready
+      until: k3s_ready.rc == 0
+      retries: 30
+      delay: 2
+      changed_when: false
+      when: k3s_mode == 'server'
+
+    - name: Wait for the sensor
+      ansible.builtin.command: k3s kubectl wait --for=condition=Ready node/{{ inventory_hostname }} --timeout=10s
+      register: k3s_node
+      until: k3s_node.rc == 0
+      retries: 12
+      delay: 5
+      changed_when: false
+      delegate_to: "{{ groups['controller'][0] }}"
+      when: k3s_mode == 'agent'
+
+  always:
+    - name: Delete the token of the sensor
+      # The identifier is the first part of ID.SECRET at the end of the token.
+      ansible.builtin.command: k3s token delete {{ k3s_token.stdout | regex_search('[a-z0-9]{6}[.][a-z0-9]{16}$') | split('.') | first }}
+      register: k3s_token_deleted
+      changed_when: k3s_token_deleted.rc == 0
+      failed_when: k3s_token_deleted.rc != 0 and 'not found' not in k3s_token_deleted.stderr
+      delegate_to: "{{ groups['controller'][0] }}"
+      when: k3s_token.stdout | default('') != ''

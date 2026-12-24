@@ -1,0 +1,43 @@
+# Settings of an experiment. values.schema.json describes each one. An experiment runs one honeypot.
+#
+# honeypot: NAME                 definition in chart/honeypots
+# sensors: {SENSOR: [ADDRESS]}   captured addresses that the honeypot answers on each sensor
+# settings: {}                   changes to the definition of the honeypot
+
+# Every sensor applies the brakes to its own traffic. An experiment changes single values.
+brakes:
+  # Each client address
+  client:
+    newPerMinute: 300
+    concurrent: 64
+    bytesPerHour: 100Mi         # sent to the client
+    udpAnswersPerMinute: 30     # limits reflection to forged addresses
+  # All clients of one /24
+  network:
+    newPerMinute: 900
+  # The honeypot on one sensor
+  honeypot:
+    concurrent: 3000
+    bytesPerSecond: 2Mi         # sent
+    receivedPerHour: 1Gi        # fetched by the honeypot
+  # Connections that the honeypot opens
+  outbound:
+    enabled: false
+    newPerMinute: 30
+    concurrent: 10
+    destinationsPerHour: 100
+    newPerDestinationPerMinute: 10
+    bytesPerConnection: 16Ki    # sent, acknowledgements excluded
+    bytesPerHour: 1Mi           # sent, acknowledgements excluded
+    receivedPerConnection: 32Mi
+    packetsPerSecond: 1000
+    longestConnection: 10m
+    dnsPerMinute: 60
+    blockedPorts: []            # added to those that the platform blocks
+    expiresAfter: 60s           # without renewal by the node agent
+  # Refused packets close one destination, and the whole outbound access when they are spread over more destinations
+  # in a minute than outbound.newPerMinute. Each further closure of the access within a day doubles the time.
+  closure:
+    refusedPerMinute: 60        # to one destination
+    first: 15m
+    longest: 24h

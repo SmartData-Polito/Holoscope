@@ -1,0 +1,22 @@
+# The private key is created on the machine and stays there.
+- name: Create the private key
+  ansible.builtin.shell: umask 077 && wg genkey > /etc/wireguard/control0.key
+  args: {creates: /etc/wireguard/control0.key}
+
+- name: Read the public key
+  ansible.builtin.shell: wg pubkey < /etc/wireguard/control0.key
+  register: tunnel_key
+  changed_when: false
+  check_mode: false
+  failed_when: tunnel_key.stdout is not match('[A-Za-z0-9+/]{43}=$')
+
+- name: Create the directory of the public keys
+  ansible.builtin.file: {path: "{{ keys }}", state: directory, mode: "0755"}
+  delegate_to: localhost
+  become: false
+  run_once: true
+
+- name: Keep the public key beside the inventory
+  ansible.builtin.copy: {content: "{{ tunnel_key.stdout }}\n", dest: "{{ keys }}/{{ inventory_hostname }}.pub", mode: "0644"}
+  delegate_to: localhost
+  become: false

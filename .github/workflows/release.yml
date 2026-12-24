@@ -1,0 +1,106 @@
+# Builds the images of a version tag such as v2.0.0, tests them in the lab on empty machines and over the former release,
+# pushes the same images to ghcr.io, and creates a draft release. Sites are deployed from the computer that holds their inventories, so this workflow needs no credentials of
+# a site.
+name: Release
+on:
+  push: {tags: ["v[0-9]+.[0-9]+.[0-9]+*"]}
+permissions: {contents: read}
+concurrency: {group: "release-${{ github.ref }}"}
+defaults: {run: {shell: bash}}
+env:
+  FORMER: v2.0.0-rc.17  # the release that sites run before this one, where the job "upgrade" starts
+jobs:
+  build:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with: {persist-credentials: false}
+      - name: Build the images
+        run: |
+          release/images.sh build
+          tar -cf images.tar dist/images chart/images.yaml
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        with: {name: images, path: images.tar, compression-level: 0, retention-days: 7, if-no-files-found: error}
+
+  check:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with: {persist-credentials: false, fetch-depth: 0}  # the check of the secrets reads the commits
+      - uses: ./.github/actions/tools
+      - run: dev/check.sh
+
+  lab:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with: {persist-credentials: false}
+      - uses: ./.github/actions/tools
+        with: {lab: "true"}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with: {name: images, path: "${{ runner.temp }}"}
+      # The step has its own limit: a step that runs out of time fails, and the log of the lab is kept.
+      - name: Install a site and test it
+        timeout-minutes: 85
+        env: {HOLOSCOPE_IMAGES: ready}
+        run: |
+          tar -xf "$RUNNER_TEMP/images.tar"
+          dev/lab/run.sh 2>&1 | tee lab.log
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        if: failure()
+        with: {name: lab-log, path: lab.log, retention-days: 7}
+
+  upgrade:
+    needs: build
+    runs-on: ubuntu-24.04
+    timeout-minutes: 100
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with: {persist-credentials: false}
+      - uses: ./.github/actions/tools
+        with: {lab: "true"}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with: {name: images, path: "${{ runner.temp }}"}
+      - name: Install the former release, install this one over it and test it
+        timeout-minutes: 85
+        env: {HOLOSCOPE_IMAGES: ready}
+        run: |
+          git fetch --quiet --depth 1 origin "refs/tags/$FORMER:refs/tags/$FORMER"
+          tar -xf "$RUNNER_TEMP/images.tar"
+          dev/lab/upgrade.sh "$FORMER" 2>&1 | tee upgrade.log
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9  # v7.0.2
+        if: failure()
+        with: {name: upgrade-log, path: upgrade.log, retention-days: 7}
+
+  publish:
+    needs: [build, check, lab, upgrade]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    permissions: {contents: write, packages: write}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1  # v7.0.1
+        with: {persist-credentials: false}
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333  # v8.0.2
+        with: {name: images, path: "${{ runner.temp }}"}
+      - name: Push the images
+        env: {TOKEN: "${{ github.token }}"}
+        run: |
+          tar -xf "$RUNNER_TEMP/images.tar"
+          export REGISTRY_AUTH_FILE=$RUNNER_TEMP/auth.json
+          jq -n --arg auth "$(printf '%s:%s' "$GITHUB_ACTOR" "$TOKEN" | base64 -w0)" '{auths: {"ghcr.io": {auth: $auth}}}' > "$REGISTRY_AUTH_FILE"
+          release/images.sh push ghcr.io/smartdata-polito/holoscope "${GITHUB_REF_NAME#v}"
+          rm "$REGISTRY_AUTH_FILE"
+      - name: Create a draft release
+        env: {GH_TOKEN: "${{ github.token }}"}
+        run: |
+          version=${GITHUB_REF_NAME#v} name=holoscope-${GITHUB_REF_NAME#v}
+          git archive -o "$name.tar.gz" --prefix="$name/chart/" --add-file=chart/images.yaml --prefix="$name/" HEAD
+          tar -tzf "$name.tar.gz" | grep -x "$name/chart/images.yaml"
+          sha256sum "$name.tar.gz" > "$name.tar.gz.sha256"
+          options=(--draft --verify-tag --title "Holoscope $version" --generate-notes)
+          if [[ $version == *-* ]]; then options+=(--prerelease); fi
+          gh release create "$GITHUB_REF_NAME" "$name.tar.gz" "$name.tar.gz.sha256" "${options[@]}"

@@ -1,0 +1,1 @@
+gvisor_url: https://storage.googleapis.com/gvisor/releases/release/{{ gvisor_version }}/x86_64/gvisor.tar.zstd

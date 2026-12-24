@@ -1,0 +1,9 @@
+# Completes the handshake and records the first message, on every TCP port of its addresses: honeypots/responder
+tcpPorts: 1-65535
+ports:
+  - {port: 30000, targetPort: 30000}
+collect: {output: events}
+check: {command: [/responder, -check]}
+resources:
+  requests: {cpu: 50m, memory: 32Mi}
+  limits: {cpu: "1", memory: 128Mi, ephemeral-storage: 64Mi}

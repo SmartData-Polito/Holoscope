@@ -1,0 +1,10 @@
+# Replays the recorded answers of a WordPress site, the persona: honeypots/wordpress
+content: /persona  # an experiment names the Secret with the persona in settings.content
+ports:
+  - {port: 80, targetPort: 8080}
+  - {port: 443, targetPort: 8443}
+collect: {output: events}
+check: {command: [/wordpress, -check]}
+resources:
+  requests: {cpu: 50m, memory: 32Mi}
+  limits: {cpu: "1", memory: 192Mi, ephemeral-storage: 64Mi}

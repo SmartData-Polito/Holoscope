@@ -1,0 +1,4 @@
+# The image of "ssh" without outbound access: each connection that it opens is an attack.
+honeypot: cowrie
+sensors:
+  sensor-2: [198.51.100.120]

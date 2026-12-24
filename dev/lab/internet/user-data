@@ -1,0 +1,48 @@
+#cloud-config
+users:
+  - name: lab
+    shell: /bin/bash
+    sudo: ALL=(ALL) NOPASSWD:ALL
+    ssh_authorized_keys: ["@SSH_KEY@"]
+package_update: true
+packages: [dnsmasq, nftables, nmap, hping3, tcpdump, iperf3, python3-scapy, conntrack, docker-registry, skopeo]
+write_files:
+  - path: /etc/sysctl.d/60-router.conf
+    content: |
+      net.ipv4.ip_forward = 1
+  - path: /etc/dnsmasq.d/lab.conf
+    content: |
+      interface=site1
+      interface=site2
+      interface=ctl
+      bind-dynamic
+      log-queries
+      no-resolv
+      server=10.0.2.3
+      address=/payload.example/192.88.99.10
+  - path: /etc/docker/registry/config.yml
+    content: |
+      version: 0.1
+      storage: {filesystem: {rootdirectory: /var/lib/docker-registry}}
+      http: {addr: ":5000"}
+  - path: /etc/nftables.conf
+    content: |
+      #!/usr/sbin/nft -f
+      flush ruleset
+      table ip nat {
+        chain postrouting {
+          type nat hook postrouting priority srcnat;
+          oifname "mgmt" masquerade
+        }
+      }
+      # Online, the lab reaches public addresses only, never the networks of the host.
+      table ip filter {
+        chain forward {
+          type filter hook forward priority filter;
+          oifname "mgmt" ip daddr { 10.0.0.0/8, 100.64.0.0/10, 169.254.0.0/16, 172.16.0.0/12, 192.168.0.0/16 } drop
+        }
+      }
+runcmd:
+  - sysctl --system
+  - systemctl enable --now nftables
+  - systemctl restart nftables dnsmasq

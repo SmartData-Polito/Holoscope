@@ -1,0 +1,13 @@
+[Unit]
+Description=Restore the rules and the tunnel after a restart during a change
+DefaultDependencies=no
+After=local-fs.target
+Before=holoscope-rules.service wg-quick@control0.service
+ConditionPathExists=/var/lib/holoscope/undo
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/sbin/holoscope-undo restore boot
+
+[Install]
+WantedBy=sysinit.target

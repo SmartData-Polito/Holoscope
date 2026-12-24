@@ -1,0 +1,64 @@
+- name: Check the names of the sites
+  ansible.builtin.assert:
+    that: hostvars[item].holoscope_site | default('') is match('[a-z0-9-]+$')
+    fail_msg: "{{ item }} needs holoscope_site, the name of its place in the storage: lower case letters, digits and hyphens"
+    quiet: true
+  loop: "{{ groups['sensors'] | default([]) }}"
+
+- name: Create the user
+  ansible.builtin.user: {name: holoscope-collect, system: true, create_home: false, shell: /usr/sbin/nologin}
+
+- name: Create the storage
+  ansible.builtin.file: {path: "{{ item }}", state: directory, owner: holoscope-collect, group: holoscope-collect, mode: "0770"}
+  loop: ["{{ collect_directory }}", "{{ collect_directory }}/raw"]  # the upload service needs raw before the first file
+
+- name: Create the directories
+  ansible.builtin.file: {path: "{{ item }}", state: directory, mode: "0755"}
+  loop: [/etc/holoscope, /etc/systemd/system/holoscope-collect.service.d]
+
+- name: Create the key
+  ansible.builtin.command: ssh-keygen -q -t ed25519 -N "" -C holoscope-collect -f /etc/holoscope/collect.key
+  args: {creates: /etc/holoscope/collect.key}
+
+- name: Give the key to the user
+  ansible.builtin.file: {path: /etc/holoscope/collect.key, owner: holoscope-collect, mode: "0400"}
+
+- name: Install the configuration
+  ansible.builtin.copy:
+    content: "{{ {'directory': collect_directory, 'key': '/etc/holoscope/collect.key', 'sensor_percent': collect_sensor_percent, 'sensor_files': collect_sensor_files, 'sensors': collect_sensors} | to_nice_json }}\n"
+    dest: /etc/holoscope/collect.json
+    mode: "0644"
+  vars:
+    # {name: {address in the control network, site, port of SSH on the sensor}} of all sensors of the inventory
+    collect_sensors: >-
+      {%- set result = {} -%}
+      {%- for s in groups['sensors'] | default([]) -%}
+      {%- set _ = result.update({s: {'address': hostvars[s].control_address.split('/')[0], 'site': hostvars[s].holoscope_site,
+                                     'port': hostvars[s].control_ssh_port | default(22) | int}}) -%}
+      {%- endfor -%}{{ result }}
+
+- name: Install the program
+  ansible.builtin.copy: {src: holoscope-collect, dest: /usr/local/sbin/holoscope-collect, mode: "0755"}
+
+- name: Install the services
+  ansible.builtin.copy: {src: "{{ item }}", dest: "/etc/systemd/system/{{ item }}", mode: "0644"}
+  loop: [holoscope-collect.service, holoscope-collect.timer]
+
+- name: Let the service write to the storage
+  ansible.builtin.copy:
+    content: "[Service]\nReadWritePaths={{ collect_directory }}\n"
+    dest: /etc/systemd/system/holoscope-collect.service.d/storage.conf
+    mode: "0644"
+
+- name: Start the timer
+  ansible.builtin.systemd_service: {name: holoscope-collect.timer, state: started, enabled: true, daemon_reload: true}
+
+- name: Read the public key
+  ansible.builtin.command: cat /etc/holoscope/collect.key.pub
+  register: collect_key
+  changed_when: false
+
+- name: Keep the public key beside the inventory
+  ansible.builtin.copy: {content: "{{ collect_key.stdout }}\n", dest: "{{ keys }}/collect.pub", mode: "0644"}
+  delegate_to: localhost
+  become: false

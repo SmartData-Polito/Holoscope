@@ -1,0 +1,43 @@
+# Machines of the lab. The addresses are private, or reserved for documentation and tests (RFC 5737, RFC 2544).
+all:
+  vars:
+    ansible_host: 127.0.0.1
+    ansible_user: lab
+    ansible_ssh_private_key_file: "{{ lookup('ansible.builtin.env', 'LAB_STATE') }}/id_ed25519"
+    ansible_ssh_common_args: -o UserKnownHostsFile=/dev/null -o StrictHostKeyChecking=no -o LogLevel=ERROR
+    keys: "{{ lookup('ansible.builtin.env', 'LAB_STATE') }}/keys"
+    lab_offset: "{{ 10 * (lookup('ansible.builtin.env', 'HOLOSCOPE_LAB') | default('0', true) | int) }}"
+  children:
+    controller:
+      hosts:
+        lab-controller:
+          ansible_port: "{{ 2203 + lab_offset | int }}"
+          control_address: 10.99.0.1/24
+          controller_endpoint: 198.18.1.10
+          controller_management: [10.0.2.0/24]
+          controller_forbidden: [10.0.0.0/8, 192.168.0.0/16, 198.18.1.0/24]
+          controller_permitted: [{address: 198.18.1.1, port: 53, protocol: udp}, {address: 198.18.1.1, port: 7480}]
+          upload_endpoint: https://198.18.1.1:7480
+          upload_buckets: {raw/: recordings, raw/files/: programs}
+          platform_contents: {persona: "{{ lookup('ansible.builtin.env', 'LAB_STATE') }}/persona"}
+    sensors:
+      vars:
+        holoscope_interface: wan
+        k3s_registries: # images come from the machine "internet"
+          mirrors:
+            docker.io: {endpoint: ["http://192.0.2.1:5000"]}
+            ghcr.io: {endpoint: ["http://192.0.2.1:5000"]}
+      hosts:
+        sensor-1: # the network routes the captured addresses to this sensor
+          ansible_port: "{{ 2202 + lab_offset | int }}"
+          control_address: 10.99.0.2/32
+          holoscope_site: lab-1
+          holoscope_routed: [203.0.113.0/24]
+          holoscope_resolvers: [198.18.3.1]
+        sensor-2: # this sensor answers ARP for the captured addresses
+          ansible_port: "{{ 2204 + lab_offset | int }}"
+          control_address: 10.99.0.3/32
+          holoscope_site: lab-2
+          holoscope_arp: [198.51.100.64/26]
+          holoscope_exclude: [198.51.100.70]
+          holoscope_resolvers: [198.51.100.1]

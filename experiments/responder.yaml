@@ -1,0 +1,5 @@
+# Handshake and first message on all TCP ports, on all sensors of a site.
+honeypot: responder
+sensors:
+  sensor-1: [203.0.113.16/28]
+  sensor-2: [198.51.100.64/28, 198.51.100.90-198.51.100.99]

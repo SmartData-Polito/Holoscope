@@ -1,10 +1,24 @@
 .vscode
-k3s-ansible/.python-version
-.vagrant
 .python-version
-.python-version
-infrastructure/vagrant/dev_admin_pub_ssh_key/*
+__pycache__/
 
-# Credentials — never commit
+# Credentials
 **/kubeconfig.yaml
 **/kubeconfig.yml
+
+# Local notes
+/notes/
+/tasks/
+
+# Lab state: VM images, disks and keys
+/.lab*/
+
+# Recorded personas: WordPress files, and the identity of a honeypot
+/honeypots/wordpress/persona*/
+
+# Releases
+/dist/
+/chart/images.yaml
+
+# Inventories of real sites are in repositories of their own
+/sites/

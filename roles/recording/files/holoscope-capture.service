@@ -1,0 +1,36 @@
+[Unit]
+Description=Packet capture of the captured addresses
+After=network-online.target holoscope-rules.service
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/sbin/holoscope capture
+Environment=HOLOSCOPE_EVENTS=/var/lib/holoscope/capture/events
+Restart=always
+RestartSec=5s
+# The main loop reports each round. Without a report in this time systemd ends the service and starts it again.
+WatchdogSec=300s
+NotifyAccess=main
+User=holoscope-capture
+AmbientCapabilities=CAP_NET_RAW CAP_NET_ADMIN
+CapabilityBoundingSet=CAP_NET_RAW CAP_NET_ADMIN
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/holoscope/capture
+ProtectHome=yes
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+UMask=0027
+MemoryMax=512M
+TimeoutStopSec=30s
+
+[Install]
+WantedBy=multi-user.target

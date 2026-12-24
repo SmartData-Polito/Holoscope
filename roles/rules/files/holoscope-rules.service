@@ -1,0 +1,17 @@
+[Unit]
+Description=Firewall rules of Holoscope
+DefaultDependencies=no
+After=local-fs.target systemd-modules-load.service systemd-sysctl.service nftables.service
+Before=network-pre.target wg-quick@control0.service k3s.service
+Wants=network-pre.target
+
+# There is no stop command: the rules stay in place when the unit stops.
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/usr/sbin/nft -f /etc/holoscope/rules.nft
+ExecReload=/usr/sbin/nft -f /etc/holoscope/rules.nft
+
+[Install]
+WantedBy=multi-user.target
+RequiredBy=wg-quick@control0.service k3s.service

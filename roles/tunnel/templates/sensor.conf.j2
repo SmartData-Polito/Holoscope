@@ -1,0 +1,10 @@
+[Interface]
+Address = {{ control_address }}
+PostUp = wg set %i private-key /etc/wireguard/control0.key
+
+# Only the address of the controller is routed into the tunnel: other sensors are not reachable.
+[Peer]
+PublicKey = {{ lookup('ansible.builtin.file', keys + '/' + groups['controller'][0] + '.pub') }}
+Endpoint = {{ control_endpoint }}:{{ control_port }}
+AllowedIPs = {{ control_controller }}/32
+PersistentKeepalive = 25

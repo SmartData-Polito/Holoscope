@@ -1,0 +1,14 @@
+# With all packages present, a deployment needs no package server.
+- name: Look for missing packages
+  ansible.builtin.command: dpkg-query -W -f '${db:Status-Status}\n' {{ packages | join(' ') }}
+  register: packages_present
+  changed_when: false
+  failed_when: false
+  check_mode: false
+
+- name: Install the packages
+  ansible.builtin.apt:
+    name: "{{ packages }}"
+    install_recommends: false
+    update_cache: true
+  when: packages_present.stdout_lines | select('equalto', 'installed') | length < packages | length

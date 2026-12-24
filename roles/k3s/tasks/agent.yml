@@ -1,0 +1,49 @@
+- name: Create the directory of the containerd configuration
+  ansible.builtin.file: {path: /var/lib/rancher/k3s/agent/etc/containerd, state: directory, mode: "0700"}
+
+- name: Register gVisor in containerd
+  ansible.builtin.copy: {src: config-v3.toml.tmpl, dest: /var/lib/rancher/k3s/agent/etc/containerd/config-v3.toml.tmpl, mode: "0600"}
+
+- name: Configure the network of the pods
+  # Honeypots answer with the size of packets that a machine on an Ethernet has, not with the one of the tunnel.
+  ansible.builtin.copy: {src: network.conflist, dest: /etc/rancher/k3s/network.conflist, mode: "0600"}
+
+- name: Configure the registries
+  ansible.builtin.copy: {content: "{{ k3s_registries | to_nice_yaml }}", dest: /etc/rancher/k3s/registries.yaml, mode: "0600"}
+  diff: false  # the file can hold the password of a registry
+
+- name: Look for the certificate of the sensor
+  ansible.builtin.stat: {path: /var/lib/rancher/k3s/agent/client-kubelet.crt}
+  register: k3s_certificate
+
+- name: Look for the sensor in the cluster
+  ansible.builtin.command: k3s kubectl get node {{ inventory_hostname }} --ignore-not-found -o name
+  register: k3s_node_name
+  changed_when: false
+  check_mode: false
+  delegate_to: "{{ groups['controller'][0] }}"
+
+- name: Admit the sensor
+  when: not k3s_certificate.stat.exists or k3s_node_name.stdout == ''
+  block:
+    - name: Look for certificates of another cluster
+      ansible.builtin.find: {paths: /var/lib/rancher/k3s/agent, patterns: ['*.crt', '*.key', '*.kubeconfig']}
+      register: k3s_former
+
+    - name: Remove the certificates of another cluster
+      ansible.builtin.file: {path: "{{ item.path }}", state: absent}
+      loop: "{{ k3s_former.files }}"
+      loop_control: {label: "{{ item.path }}"}
+
+    # For 15 minutes the token admits any sensor of the inventory that has no node. After its first start the sensor uses
+    # its certificate, and tasks/main.yml deletes the token.
+    - name: Create a token
+      ansible.builtin.command: k3s token create --ttl 15m --description {{ inventory_hostname }}
+      register: k3s_token
+      changed_when: true
+      no_log: true
+      delegate_to: "{{ groups['controller'][0] }}"
+
+    - name: Give the token to the sensor
+      ansible.builtin.copy: {content: "{{ k3s_token.stdout }}\n", dest: /etc/rancher/k3s/token, mode: "0600"}
+      no_log: true

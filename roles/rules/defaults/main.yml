@@ -1,0 +1,26 @@
+# Sensor
+#
+# Interface that receives the captured traffic. It has no default: a wrong value leaves the sensor open.
+# holoscope_interface: eth0
+
+# Captured addresses. A range is a network, an address, or FIRST-LAST.
+holoscope_routed: []   # routed to the sensor by the network
+holoscope_arp: []      # on the local network of the sensor, which answers ARP for them
+holoscope_exclude: []  # addresses in these ranges that belong to other machines
+
+# TCP ports of the sensor that stay reachable on the capture interface, and from where: [{port: 22, sources: [192.0.2.0/24]}].
+# With the control network this can be empty: the sensor is then invisible there.
+holoscope_management: []
+
+holoscope_resolvers: []  # DNS servers for honeypots with outbound access
+holoscope_protected: []  # public networks that no honeypot may contact, for example the one of the controller
+
+# Other settings of sensor/holoscope/config.py: limits, ceiling, blocked_ports, capture, logs.
+holoscope_settings: {}
+
+holoscope_max_connections: 262144  # connection table of the kernel
+
+# Controller
+controller_management: []                    # networks with access to SSH of the controller
+controller_forbidden: []                     # networks that the rules block for outgoing connections
+controller_permitted: []                     # exceptions in these networks: [{address: ..., port: ..., protocol: udp}], TCP without a protocol

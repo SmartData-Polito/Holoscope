@@ -1,0 +1,19 @@
+[Unit]
+Description=K3s {{ k3s_mode }}
+After=network-online.target holoscope-rules.service wg-quick@control0.service
+Wants=network-online.target wg-quick@control0.service
+Requires=holoscope-rules.service
+
+[Service]
+Type=notify
+ExecStart=/usr/local/bin/k3s {{ k3s_mode }}
+KillMode=process
+Delegate=yes
+LimitNOFILE=1048576
+TasksMax=infinity
+TimeoutStartSec=0
+Restart=always
+RestartSec=5s
+
+[Install]
+WantedBy=multi-user.target

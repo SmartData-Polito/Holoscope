@@ -1,4 +1,0 @@
-# roles/docker_build/defaults/main.yml
----
-project_root: "/tmp/build-workspace"
-image_tag: "latest"

@@ -1,0 +1,74 @@
+# The recording of the packets is independent of the cluster.
+- name: Stop if another machine uses an address that the sensor would answer for
+  ansible.builtin.command: holoscope check
+  changed_when: false
+  when: holoscope_arp | default([]) | length > 0
+
+# A fixed number that images do not use: without it the first free one can be that of a honeypot, such as 999 of Cowrie.
+- name: Create the group
+  ansible.builtin.group: {name: holoscope-capture, gid: "{{ capture_user }}", system: true}
+
+- name: Create the user
+  ansible.builtin.user:
+    name: holoscope-capture
+    uid: "{{ capture_user }}"
+    group: holoscope-capture
+    system: true
+    home: /etc/holoscope/collect
+    create_home: false
+    shell: /bin/sh  # SSH needs it to start the one command below. The user has no password.
+
+# The pods of the agent and of the logs are root, and they follow the names in these directories. The capture and the
+# export read there through their group and cannot place a link.
+- name: Create the directories that root writes
+  ansible.builtin.file: {path: "/var/lib/holoscope/{{ item }}", state: directory, owner: root, group: holoscope-capture, mode: "0750"}
+  loop: [agent, logs]
+
+# The export runs as holoscope-capture and deletes the files that the controller has stored.
+- name: Create the directories of the capture and of the finished logs
+  ansible.builtin.file: {path: "/var/lib/holoscope/{{ item }}", state: directory, owner: holoscope-capture, group: holoscope-capture, mode: "0750"}
+  loop: [capture, logs/ready, logs/files]
+
+# The pods write the events of each day, and the export deletes the file of a day that the controller has stored. A new
+# file gets the group of its directory. The capture creates capture/events itself.
+- name: Create the directories of the events of the pods
+  ansible.builtin.file: {path: "/var/lib/holoscope/{{ item }}", state: directory, owner: root, group: holoscope-capture, mode: "2775"}
+  loop: [agent/events, logs/events]
+
+- name: Install the services
+  ansible.builtin.copy: {src: "{{ item }}", dest: "/etc/systemd/system/{{ item }}", mode: "0644"}
+  loop: [holoscope-addresses.service, holoscope-capture.service]
+
+- name: Start the services
+  ansible.builtin.systemd_service: {name: "{{ item }}", state: started, enabled: true, daemon_reload: true}
+  loop: [holoscope-addresses, holoscope-capture]
+
+# The times of the files decide, not the changes of this run: a former run can have ended after the change of a file.
+# Each service has its own time: the capture also starts again alone, after a failure.
+- name: Look for files that are newer than each running service
+  ansible.builtin.shell: >-
+    find /etc/holoscope/sensor.json /usr/local/lib/holoscope/holoscope/*.py /etc/systemd/system/{{ item }}.service
+    -newermt "$(systemctl show --timestamp=unix -P ActiveEnterTimestamp {{ item }})"
+  args: {executable: /bin/bash}
+  loop: [holoscope-addresses, holoscope-capture]
+  register: recording_files
+  changed_when: false
+
+- name: Restart each service that is older than its files
+  ansible.builtin.systemd_service: {name: "{{ item.item }}", state: restarted}
+  loop: "{{ recording_files.results }}"
+  loop_control: {label: "{{ item.item }}"}
+  when: item.stdout != ''
+
+# The controller fetches finished recordings, logs and captured files. Its key is restricted to its address and to the export program.
+- name: Create the directories for the key of the controller
+  ansible.builtin.file: {path: "{{ item }}", state: directory, mode: "0755"}
+  loop: [/etc/holoscope/collect, /etc/holoscope/collect/.ssh]
+
+- name: Install the key of the controller
+  ansible.builtin.copy:
+    content: |
+      # Managed by the deployment
+      restrict,from="{{ control_controller }}",command="/usr/local/sbin/holoscope export" {{ lookup('ansible.builtin.file', keys + '/collect.pub') }}
+    dest: /etc/holoscope/collect/.ssh/authorized_keys
+    mode: "0644"

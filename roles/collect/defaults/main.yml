@@ -1,0 +1,3 @@
+collect_directory: /srv/holoscope   # storage of the recordings
+collect_sensor_percent: 25         # share of its disk that the files of one sensor may use
+collect_sensor_files: 250000       # number of files of one sensor that the storage may hold

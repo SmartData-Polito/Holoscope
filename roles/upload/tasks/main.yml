@@ -1,0 +1,42 @@
+- name: Look for the key of the storage
+  ansible.builtin.stat: {path: /etc/holoscope/s3.env}
+  register: upload_key
+
+- name: Check the settings
+  ansible.builtin.assert:
+    that: [upload_endpoint is match('https://'), upload_buckets | length > 0, upload_key.stat.exists]
+    fail_msg: >-
+      The upload needs upload_endpoint (https://HOST:PORT), upload_buckets, and the key as /etc/holoscope/s3.env on the controller,
+      with the lines AWS_ACCESS_KEY_ID=... and AWS_SECRET_ACCESS_KEY=...
+    quiet: true
+
+- name: Protect the key
+  ansible.builtin.file: {path: /etc/holoscope/s3.env, owner: root, group: root, mode: "0400"}
+
+- name: Create the user
+  ansible.builtin.user: {name: holoscope-upload, system: true, create_home: false, shell: /usr/sbin/nologin}
+
+- name: Install the configuration
+  ansible.builtin.copy:
+    content: "{{ {'directory': collect_directory, 'endpoint': upload_endpoint, 'region': upload_region, 'buckets': upload_buckets, 'credentials': 's3', 'keep_days': upload_keep_days} | to_nice_json }}\n"
+    dest: /etc/holoscope/upload.json
+    mode: "0644"
+
+- name: Install the program
+  ansible.builtin.copy: {src: holoscope-upload, dest: /usr/local/sbin/holoscope-upload, mode: "0755"}
+
+- name: Install the services
+  ansible.builtin.copy: {src: "{{ item }}", dest: "/etc/systemd/system/{{ item }}", mode: "0644"}
+  loop: [holoscope-upload.service, holoscope-upload.timer]
+
+- name: Create the directory of the settings of the service
+  ansible.builtin.file: {path: /etc/systemd/system/holoscope-upload.service.d, state: directory, mode: "0755"}
+
+- name: Let the service delete delivered files
+  ansible.builtin.copy:
+    content: "[Service]\nReadWritePaths={{ collect_directory }}/raw\n"
+    dest: /etc/systemd/system/holoscope-upload.service.d/storage.conf
+    mode: "0644"
+
+- name: Start the timer
+  ansible.builtin.systemd_service: {name: holoscope-upload.timer, state: started, enabled: true, daemon_reload: true}
