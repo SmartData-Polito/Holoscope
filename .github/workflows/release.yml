@@ -8,7 +8,7 @@ permissions: {contents: read}
 concurrency: {group: "release-${{ github.ref }}"}
 defaults: {run: {shell: bash}}
 env:
-  FORMER: v2.0.0-rc.17  # the release that sites run before this one, where the job "upgrade" starts
+  FORMER: v2.0.0  # the release that sites run before this one, where the job "upgrade" starts
 jobs:
   build:
     runs-on: ubuntu-24.04
