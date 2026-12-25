@@ -101,6 +101,7 @@ class Format(unittest.TestCase):
             "check with a command that is text": ("cowrie", lambda v: v["settings"].update(check={"command": "true"}), "settings.check.command"),
             "check with an unknown setting": ("cowrie", lambda v: v["settings"].update(check={"period": 5}), "settings.check.period"),
             "check without time to start": ("cowrie", lambda v: v["settings"].update(check={"start": 0}), "settings.check.start"),
+            "lines of a check that are no text": ("cowrie", lambda v: v["settings"].update(check={"lines": {"output": 5}}), "settings.check.lines.output"),
         }
         for what, (name, change, expected) in cases.items():
             with self.subTest(what):
@@ -111,13 +112,14 @@ class Format(unittest.TestCase):
         """Helm refuses a name that would add settings to an object. Its message has the pattern of the name, and the place in some versions only."""
         with open(os.path.join(CHART, "values.schema.json"), encoding="utf-8") as f:
             definitions = json.load(f)["definitions"]
-        variable, path = definitions["env"]["propertyNames"]["pattern"], definitions["path"]["pattern"]
+        variable, path, source = definitions["env"]["propertyNames"]["pattern"], definitions["path"]["pattern"], definitions["source"]["pattern"]
         cases = {
             "variable with a line break": ({"env": {"A\nB": "x"}}, variable),
             "variable with other settings": ({"env": {"A, valueFrom: {secretKeyRef: {name: s, key: k}}}  #": "x"}}, variable),
             "writable directory with other settings": ({"writable": {"/data, subPath: x": "1Mi"}}, path),
             "directory of files with a line break": ({"files": {"/etc/a\nb": {"f": "x"}}}, path),
             "collected directory with a space": ({"collect": {"files": {"samples": "/var/lib/a b"}}}, path),
+            "lines of a check for a source with a space": ({"check": {"command": ["/check"], "lines": {"a b": "x"}}}, source),
         }
         for what, (settings, pattern) in cases.items():
             with self.subTest(what):
@@ -225,6 +227,34 @@ class Objects(unittest.TestCase):
                 self.assertEqual(container["livenessProbe"], {"exec": {"command": command}, "periodSeconds": 30, "timeoutSeconds": 10,
                                                               "failureThreshold": 3})
                 self.assertNotIn("readinessProbe", container)
+
+    def test_lines_of_a_check(self):
+        """The pod declares the lines that its check causes, for the sensor that leaves them out of the logs."""
+        def declared(name, **settings):
+            values = {"honeypot": name, "sensors": {"sensor-1": ["203.0.113.1"]}, "settings": settings}
+            return json.loads(objects(values)["DaemonSet"][0]["spec"]["template"]["metadata"]["annotations"]["holoscope.io/collect"])
+        with open(os.path.join(CHART, "honeypots", "cowrie.yaml"), encoding="utf-8") as f:
+            lines = yaml.safe_load(f)["check"]["lines"]
+        found = declared("cowrie")
+        self.assertEqual((found["check"], sorted(found)), (lines, ["check", "files", "logs"]))
+        local = b'{"session":"a9c580267c78","protocol":"ssh","src_ip":"127.0.0.1","src_port":49200,"dst_ip":"127.0.0.1","dst_port":2222,'
+        events = [local + b'"eventid":"cowrie.session.connect","message":"New connection: 127.0.0.1:49200 (127.0.0.1:2222) [session: a9c580267c78]"}',
+                  local + b'"duration_ms":2,"eventid":"cowrie.session.closed","message":"Connection lost after 2 milliseconds"}',
+                  b'{"eventid": "cowrie.session.closed", "src_ip": "127.0.0.1"}',
+                  local + b'"eventid":"cowrie.login.success","username":"root"}',
+                  b'{"session":"0c1f","src_ip":"198.51.100.7","dst_ip":"127.0.0.1","eventid":"cowrie.session.connect"}',
+                  b'{"session":"0c1f","src_ip":"198.51.100.7","eventid":"cowrie.command.input",'
+                  b'"input":"echo \\"src_ip\\":\\"127.0.0.1\\",\\"eventid\\":\\"cowrie.session.closed\\""}']
+        self.assertEqual([bool(re.search(lines["events"].encode(), line)) for line in events], [True, True, True, False, False, False])
+        output = [b"2026-12-25T01:35:10.717509Z [ssh,a9c580267c78,127.0.0.1] New connection: 127.0.0.1:49200 (127.0.0.1:2222) [session: a9c580267c78]",
+                  b"2026-12-25T01:35:10.719713Z [HoneyPotSSHTransport,0,127.0.0.1] connection lost",
+                  b"2026-12-25T01:35:10.720603Z [ssh,a9c580267c78,127.0.0.1] Connection lost after 2 milliseconds",
+                  b"2026-12-25T01:35:10.713895Z [cowrie.ssh.factory.CowrieSSHFactory] No moduli, no diffie-hellman-group-exchange-sha1",
+                  b"2026-12-25T01:35:11.000000Z [HoneyPotSSHTransport,1,127.0.0.1] CMD: id",
+                  b"2026-12-25T01:35:11.000000Z [HoneyPotSSHTransport,5,198.51.100.7] CMD: echo [ssh,x,127.0.0.1] New connection: x"]
+        self.assertEqual([bool(re.search(lines["output"].encode(), line)) for line in output], [True, True, True, False, False, False])
+        self.assertNotIn("check", declared("responder"))
+        self.assertEqual(declared("responder", check={"command": ["/bin/check"], "lines": {"output": "^check "}})["check"], {"output": "^check "})
 
     def test_check_of_an_experiment(self):
         """An experiment changes the check of its honeypot. The time to start counts in checks of 5 seconds."""

@@ -133,7 +133,13 @@
       "additionalProperties": false,
       "properties": {
         "command": {"type": "array", "minItems": 1, "items": {"type": "string"}, "description": "Program and arguments. It ends with 0 while the honeypot accepts connections"},
-        "start": {"type": "integer", "minimum": 5, "maximum": 900, "description": "Seconds that the honeypot has to pass its first check. Default 60"}
+        "start": {"type": "integer", "minimum": 5, "maximum": 900, "description": "Seconds that the honeypot has to pass its first check. Default 60"},
+        "lines": {
+          "description": "Lines that the check causes in a log or in the output, which the sensor leaves out and counts: {SOURCE: regular expression}",
+          "type": "object",
+          "propertyNames": {"$ref": "#/definitions/source"},
+          "additionalProperties": {"type": "string", "minLength": 1, "maxLength": 200}
+        }
       }
     },
     "resources": {

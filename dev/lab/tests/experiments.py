@@ -3,7 +3,8 @@ import json
 import re
 import time
 
-from common import EXPERIMENTS, SENSORS, active, apply, expect, experiments, helm, kubectl, on_sensors, pods, quick, ssh, together, wait_for
+from common import (EXPERIMENTS, SENSORS, active, apply, events, expect, experiments, helm, kubectl, on_sensors, pods, quick, ssh, together,
+                    wait_for)
 
 
 def limits(sensor):
@@ -20,6 +21,10 @@ def start():
     targets = ["203.0.113.5:80", "198.51.100.112:80", "203.0.113.70:22", "198.51.100.104:22", "203.0.113.96:5000", "198.51.100.64:5000"]
     seconds = wait_for("answers", lambda: quick(*targets) == ["open"] * 6, 60)  # Cowrie starts slowly
     expect("the honeypots answer on both sensors", seconds is not None, f"after {seconds} s")
+    stated = on_sensors(lambda s: (len(events(s, "", "experiments")),
+                                   sorted({e["honeypot"] for e in events(s, "", "experiment") if e["addresses"] and e["pod"] and e.get("image")})))
+    expect("the events of each sensor state its honeypots with their addresses and images",
+           all(lists and {n for n, where in EXPERIMENTS.items() if s in where} <= set(named) for s, (lists, named) in stated.items()), stated)
 
 
 def change():

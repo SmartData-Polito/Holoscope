@@ -11,11 +11,11 @@ chart. `chart/images.yaml` in it has the images of this version with their diges
 `versions.yml` and with their checksums.
 
 ```sh
-curl -fLO https://github.com/SmartData-Polito/Holoscope/releases/download/v2.0.0/holoscope-2.0.0.tar.gz
-curl -fLO https://github.com/SmartData-Polito/Holoscope/releases/download/v2.0.0/holoscope-2.0.0.tar.gz.sha256
-sha256sum --check holoscope-2.0.0.tar.gz.sha256
-tar -xzf holoscope-2.0.0.tar.gz
-cd holoscope-2.0.0
+curl -fLO https://github.com/SmartData-Polito/Holoscope/releases/download/v2.0.1/holoscope-2.0.1.tar.gz
+curl -fLO https://github.com/SmartData-Polito/Holoscope/releases/download/v2.0.1/holoscope-2.0.1.tar.gz.sha256
+sha256sum --check holoscope-2.0.1.tar.gz.sha256
+tar -xzf holoscope-2.0.1.tar.gz
+cd holoscope-2.0.1
 ```
 
 ## Inventory

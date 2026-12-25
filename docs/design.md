@@ -104,7 +104,10 @@ run, also after one that has failed or that systemd has ended at its time limit.
 
 A check connection to Cowrie comes from `127.0.0.1`. Cowrie records it as the events `cowrie.session.connect` and
 `cowrie.session.closed` with this `src_ip`, and in five lines of its output: at most once in 5 minutes, and never while
-clients connect more often.
+clients connect more often. The sensor leaves out these two events and the three lines of the output that name this
+source, and counts them in the event `check-lines`, see [Logs and captured files](#logs-and-captured-files). Two lines
+of the output stay: every connection causes them, and they name no client. Other events of a session from `127.0.0.1`
+are stored. The connection stays inside the pod, so the packet capture and the connection records do not contain it.
 
 ### Packet capture
 
@@ -164,6 +167,23 @@ A file stores events until it has 256 MiB. Its last line is then the event `even
 that day are in the journal of the service only. An event that cannot be written to its file is in the journal, followed
 by `event-not-stored`. The journal also has `alive-not-reported` when a service cannot report a round for its check.
 
+### Honeypot of an address
+
+The packets of all captured addresses are in the same recordings. The events of the agent state which honeypot has an
+address, and since when:
+
+| Event | Content |
+|---|---|
+| `experiments` | Names of the honeypots on the sensor: at the start of the agent, and in its first round of each day in UTC. An `experiment` follows for each name, so the file of each day states all experiments of the sensor |
+| `experiment` | A honeypot with its `addresses`, its `ports` (protocol, ports of the addresses, port of the pod), the address of its `pod`, the `image` of this pod and its `brakes`. The agent also writes it when one of these values changes |
+| `experiment-ended` | The honeypot has left the sensor |
+| `pods` | Addresses of the pods of each honeypot, when they change |
+
+An address belongs to the honeypot of the last `experiment` that lists it, until an `experiment` of this honeypot
+without the address, or its `experiment-ended`. The honeypot answers while the event has a `pod`, with the program of
+`image`. A captured address that no experiment lists gives no answer. In the storage these events are in `raw/events`,
+in the files `agent-DATE.jsonl`.
+
 ### Logs and captured files
 
 The definition of a honeypot in `chart/honeypots` states what it records. The paths are in directories of `writable`:
@@ -220,6 +240,7 @@ honeypots, and below `paused_below_percent` the logs wait too.
 | `logs-service` | Start of the program, with its settings |
 | `log-file` | A file of lines is complete and in `ready/`, with its `lines` and `bytes`. `dropped_bytes` counts the lines above `file_bytes` |
 | `logs-dropped` | Lines that are not stored. `reason` is `file_bytes` (lines above this limit), `deleted` (the honeypot deleted a log before the copy) or `pod_gone` (the volumes of a pod disappeared before the copy). The last two have the number of `bytes` |
+| `check-lines` | Lines that the check of a honeypot has caused and that the service has left out in a period of `logs.seconds`, see `check.lines` in [New honeypots](experiments.md#new-honeypots): `honeypot`, `source` and the number of `lines` |
 | `log-shortened` | The honeypot has shortened its log |
 | `captured-file-left` | Captured files stay in the honeypot. `reason` is the limit, `disk` (little free space) or `changing` (a file changed during its copy). The event names the first file of each reason in a period |
 | `source-crowded` | A directory has 2000 entries or more. Each round examines 2000 of them, and the others wait. A stored file that leaves this part and returns to it is stored again |

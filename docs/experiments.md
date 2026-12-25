@@ -104,14 +104,15 @@ image. The honeypot runs as an unprivileged user with a read-only image, and lis
 | `ports` | Ports of the captured addresses and of the program: `[{port: 22, targetPort: 2222}]`, with `protocol: UDP` for UDP |
 | `tcpPorts` | Range of TCP ports that all go to the first entry of `ports`: `"1-65535"` |
 | `content` | Directory where the program expects the content that each experiment names |
-| `check` | `command`: program of the image with its arguments, which ends with 0 while the honeypot accepts connections. `start`: seconds that the honeypot has to pass its first check, from 5 to 900. Default 60 |
+| `check` | `command`: program of the image with its arguments, which ends with 0 while the honeypot accepts connections. `start`: seconds that the honeypot has to pass its first check, from 5 to 900. Default 60. `lines`: for a log of `collect` or for the output, a regular expression of Python with up to 200 characters, which finds the lines of the check |
 
 The other settings are those of the table above.
 
 The sensor runs `check.command` inside the pod: every 5 seconds until it passes, then every 30 seconds. It restarts the
 container after 3 failures in a row, see [Checks](design.md#checks). A command that connects to the honeypot uses the
-loopback address, so that the rules and the brakes of the sensor do not see it. The definition states what the honeypot
-records for such a connection. A definition without `check` has no check. The check of the responder and of WordPress
+loopback address, so that the rules and the brakes of the sensor do not see it. A honeypot that records such a
+connection names these lines in `check.lines`, as `chart/honeypots/cowrie.yaml` does: the sensor leaves them out of the
+stored logs and counts them in the event `check-lines`. A definition without `check` has no check. The check of the responder and of WordPress
 connects to the ports of their default arguments: an experiment that changes a port in `args` also sets `check.command`
 with the same argument.
 

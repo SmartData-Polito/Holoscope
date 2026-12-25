@@ -105,6 +105,7 @@ class Agent:
         self.honeypots, self.pods, self.sources, self.invalid = [], {}, None, {}
         self.prefixes, self.assigned, self.addresses = {}, None, None  # in the kernel
         self.applied, self.refusals, self.reason = {}, {}, None        # as last reported
+        self.day = None                                                # of the last list of the experiments
         self.unloaded, self.ahead, self.boot, self.counting = {}, {}, boot(), False
         self.counts, self.reported = {}, {}
         self.stopped = self.silent = False
@@ -302,14 +303,17 @@ class Agent:
         old = existing - set(prefixes.values())
         if old:
             host.nft(rules.forget(old, objects(host)))
-        applied = {h.name: {"addresses": [str(n) for n in h.nets], "ports": h.rule_ports(), "pod": h.pod, "brakes": h.brakes}
-                   for h in accepted}
+        applied = {h.name: {"addresses": [str(n) for n in h.nets], "ports": h.rule_ports(), "pod": h.pod, "image": h.image,
+                            "brakes": h.brakes} for h in accepted}
+        day = now // 86400  # the events of each day in UTC state all experiments, also those that have not changed
+        if day != self.day:
+            host.log({"event": "experiments", "honeypots": sorted(applied)})
         for name, settings in applied.items():
-            if self.applied.get(name) != settings:
+            if day != self.day or self.applied.get(name) != settings:
                 host.log({"event": "experiment", "honeypot": name, **settings})
         for name in set(self.applied) - set(applied):
             host.log({"event": "experiment-ended", "honeypot": name})
-        self.applied = applied
+        self.applied, self.day = applied, day
         return {h.name for h in permitted}
 
     def report(self, state, open_for, now):

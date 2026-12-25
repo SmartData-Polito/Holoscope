@@ -27,7 +27,7 @@ def pod(name, address, ready=True, created="1", annotations=None, **meta):
     """A pod with two volumes below /log, one below /etc/app that it cannot change, and a container with another one."""
     return {"metadata": {"name": f"{name}-{address}", "namespace": "sensor-1", "uid": address, "creationTimestamp": created,
                          "labels": {"holoscope.io/experiment": name}, "annotations": annotations or {}, **meta},
-            "spec": {"containers": [{"name": "honeypot", "volumeMounts": [
+            "spec": {"containers": [{"name": "honeypot", "image": f"registry.example/{name}@sha256:{'0' * 64}", "volumeMounts": [
                 {"name": "w1", "mountPath": "/log"}, {"name": "w2", "mountPath": "/log/old"}, {"name": "f1", "mountPath": "/etc/app"}]}],
                 "volumes": [{"name": "w1", "emptyDir": {}}, {"name": "w2", "emptyDir": {}}, {"name": "f1", "configMap": {}}]},
             "status": {"podIP": address, "conditions": [{"type": "Ready", "status": "False"}], "containerStatuses": [{"ready": ready}]}}

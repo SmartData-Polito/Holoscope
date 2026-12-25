@@ -10,6 +10,9 @@ A honeypot may be under the control of an attacker, and all its files with it. T
 - limits the events that one honeypot causes in an hour, and counts the others
 - treats the content as data: a line that is not a JSON object becomes the text of one
 
+The check of a honeypot can cause lines of its own, such as a connection from the pod itself. A pod declares them with a
+regular expression for a log. The service leaves out the lines that the expression finds, and counts them in an event.
+
 The volumes of a honeypot are small and in memory. The service releases the memory of log lines that it has stored, and
 removes captured files an hour after it has stored them, or earlier when the volume is more than half full.
 """
@@ -82,8 +85,11 @@ def readable(name):
     return os.fsencode(name).decode("utf-8", "backslashreplace")
 
 
-def file_lines(data, stamp, final):
-    """Return (bytes used, entries) of a part of a log file. The last line is used when it is complete."""
+def file_lines(data, stamp, final, skip=None):
+    """Return (bytes used, entries) of a part of a log file. The last line is used when it is complete.
+
+    skip: a function that tells whether a line is left out.
+    """
     used, count = data.rfind(b"\n") + 1, data.count(b"\n")
     if count > LINES:
         used = data.rfind(b"\n", 0, len(data) * LINES // count) + 1 or data.find(b"\n") + 1
@@ -95,23 +101,25 @@ def file_lines(data, stamp, final):
         while at < used:
             end = data.find(b"\n", at, used)
             end = min(used if end < 0 else end, at + LINE)
-            if end > at:
+            if end > at and not (skip and skip(data[at:end])):
                 yield entry(data[at:end], stamp)
             at = end + (data[end:end + 1] == b"\n")
     return used, entries()
 
 
-def output_lines(data, stamp, final):
+def output_lines(data, stamp, final, skip=None):
     """Return (bytes used, entries) of a part of the container output.
 
     The runtime divides long lines: all parts but the last one have the mark P. The used bytes end where no line is open.
+    skip: a function that tells whether a line is left out. It receives the lines of the used bytes, without the fields
+    of the runtime.
     """
-    used, at, entries, complete, opened = 0, 0, [], 0, {}
+    used, at, lines, complete, opened = 0, 0, [], 0, {}
 
     def finish(stream):
         when, parts = opened.pop(stream)
         if any(parts):
-            entries.append(entry(b"".join(parts), when, stream=stream))
+            lines.append((b"".join(parts), when, {"stream": stream}))
 
     while (end := data.find(b"\n", at)) >= 0:
         start, at = at, end + 1
@@ -123,17 +131,17 @@ def output_lines(data, stamp, final):
             if m[3] == b"F" or sum(map(len, parts)) >= LINE:
                 finish(stream)
         else:
-            entries.append(entry(data[start:end], stamp))
+            lines.append((data[start:end], stamp, {}))
         if not opened:
-            used, complete = at, len(entries)
+            used, complete = at, len(lines)
     if not used and len(data) >= CHUNK or final:
         for stream in list(opened):
             finish(stream)
         if final and data[at:]:
-            entries.append(entry(data[at:], stamp))
+            lines.append((data[at:], stamp, {}))
             at = len(data)
-        used, complete = at, len(entries)
-    return used, entries[:complete]
+        used, complete = at, len(lines)
+    return used, [entry(line, when, **fields) for line, when, fields in lines[:complete] if not (skip and skip(line))]
 
 
 def output_order(name):
@@ -183,12 +191,14 @@ class Service:
         self.state_path, self.saved = os.path.join(folder, "state.json"), None
         self.pods, self.mode = {}, "full"
         self.current, self.dropped = {}, {}      # (honeypot, source): file, and bytes that its limit has dropped
+        self.checks = {}                         # "HONEYPOT/SOURCE": lines of the check that this period has left out
         self.period, self.count, self.reported, self.told = None, {}, set(), {}
         self.changed, self.released, self.to_release = {}, {}, []
         self.held = {}                           # container output that stays open: {uid: {inode: descriptor}}
         self.recover()
 
-    # State: positions in the logs, captured files that are stored, and the length of each file in active/
+    # State: positions in the logs, captured files that are stored, the length of each file in active/, and the lines
+    # of the checks that are counted and not reported yet
 
     def recover(self):
         """Complete the files of an earlier run. Lines behind the stored length are copied again from their source."""
@@ -198,6 +208,7 @@ class Service:
         except FileNotFoundError:
             state = {}
         self.positions, self.stored = state.get("positions", {}), state.get("stored", {})
+        self.checks = state.get("checks", {})
         for name in sorted(os.listdir(self.active)):
             path, length = os.path.join(self.active, name), state.get("active", {}).get(name, 0)
             if length:
@@ -210,7 +221,7 @@ class Service:
         """Store the copied lines first and then the positions behind them."""
         for lines in self.current.values():
             lines.sync()
-        text = json.dumps({"positions": self.positions, "stored": self.stored,
+        text = json.dumps({"positions": self.positions, "stored": self.stored, "checks": self.checks,
                            "active": {os.path.basename(f.path): f.synced for f in self.current.values()}})
         if text != self.saved:
             store.replace(self.state_path, text)
@@ -240,6 +251,19 @@ class Service:
             lines.write(line)
         return 0
 
+    def of_check(self, key, expression):
+        """Return a function that tells whether a line comes from the check of the honeypot, and counts those lines."""
+        if not expression:
+            return None
+        search, name = re.compile(expression.encode()).search, "/".join(key)
+
+        def skip(line):
+            if not search(line):
+                return False
+            self.checks[name] = self.checks.get(name, 0) + 1
+            return True
+        return skip
+
     def follow(self, pod, source, folder, names, parse, volume, now):
         """Copy the new lines of one log, from its oldest file to the current one. Return whether there is more.
 
@@ -247,6 +271,7 @@ class Service:
         volume would prevent the cluster from removing it.
         """
         where, key, prefix = {"honeypot": pod["honeypot"], "source": source}, (pod["honeypot"], source), f"{pod['uid']}/{source}"
+        skip = self.of_check(key, pod.get("check", {}).get(source))
         positions = self.positions.setdefault(prefix, {})
         budget, present, held = CHUNK, set(), {} if volume else self.held.setdefault(pod["uid"], {})
         deleted = {inode: d for inode, d in held.items() if not os.fstat(d).st_nlink}
@@ -280,7 +305,7 @@ class Service:
                         break
                     f.seek(at["offset"])
                     data = f.read(CHUNK)
-                    used, entries = parse(data, utc(now), final and at["offset"] + len(data) >= status.st_size)
+                    used, entries = parse(data, utc(now), final and at["offset"] + len(data) >= status.st_size, skip)
                     if not used:
                         break
                     lost = self.write(key, entries, now)
@@ -520,11 +545,14 @@ class Service:
             self.log(event)
 
     def summarize(self):
-        """Write the number of events that tell() has left out, and begin to count again."""
+        """Write the lines of the checks and the number of events that tell() has left out, and begin to count again."""
+        for name, count in sorted(self.checks.items()):
+            honeypot, _, source = name.partition("/")
+            self.log({"event": "check-lines", "honeypot": honeypot, "source": source, "lines": count})
         for honeypot, count in self.told.items():
             if count > EVENTS:
                 self.log({"event": "events-suppressed", "honeypot": honeypot, "events": count - EVENTS})
-        self.told = {}
+        self.told, self.checks = {}, {}
 
     def free_percent(self):
         usage = shutil.disk_usage(self.active)

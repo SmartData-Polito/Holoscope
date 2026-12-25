@@ -15,7 +15,9 @@ raw/files/site=SITE/sensor=NAME/date=YYYY-MM-DD/SHA256
 place keeps its name and gets a new `holoscope_site`.
 
 The files in `raw/events` and `raw/logs` have one JSON object on each line. `raw/files` has programs and other files of
-attackers, named by the checksum of their content. [Design](design.md#recordings) describes the content.
+attackers, named by the checksum of their content. [Design](design.md#recordings) describes the content. The packets of
+all addresses of a sensor are in the same files: the events `experiment` in `raw/events` state the honeypot of each
+address, see [Honeypot of an address](design.md#honeypot-of-an-address).
 
 ## Collection
 

@@ -8,7 +8,7 @@ import yaml
 
 ROOT = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "..", "..")
 sys.path.insert(0, os.path.join(ROOT, "sensor"))
-from holoscope import brakes, capture, config, logs, rules, system  # noqa: E402
+from holoscope import agent, brakes, capture, cluster, config, logs, rules, system  # noqa: E402
 
 UNITS = {"KiB": 1 << 10, "MiB": 1 << 20, "GiB": 1 << 30}
 
@@ -89,6 +89,15 @@ class Documents(unittest.TestCase):
                       f"above {logs.EVENTS},", f"after {logs.QUIET} seconds without a change", f"until it has {system.DAY >> 20} MiB",
                       f"and {capture.STALLED} seconds more", f"from 1 second to {system.RETRY} seconds", f"is {capture.MARGIN} percent of the disk above"):
             self.assertIn(limit, text)
+
+    def test_record_of_the_experiments(self):
+        """The events of the agent that state the honeypot of an address are explained, and the limit of an expression is that of the program."""
+        text = read("design.md")
+        with open(agent.__file__, encoding="utf-8") as f:
+            events = set(re.findall(r'"event": "(experiment[a-z-]*|pods)"', f.read()))
+        self.assertEqual(events, {"experiments", "experiment", "experiment-ended", "pods"})
+        self.assertEqual([e for e in sorted(events) if f"| `{e}` |" not in text], [])
+        self.assertIn(f"with up to {cluster.EXPRESSION} characters", read("experiments.md"))
 
     def test_variables_of_the_inventory(self):
         """Every variable in the documents exists in a role, and those that a person sets are in the documents."""

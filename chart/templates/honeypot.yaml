@@ -32,7 +32,9 @@ spec:
     metadata:
       labels: {holoscope.io/experiment: {{ $name | quote }}}
       annotations:
-        holoscope.io/collect: {{ toJson ($h.collect | default dict) | quote }}
+        {{- $collect := deepCopy ($h.collect | default dict) }}
+        {{- with ($h.check | default dict).lines }}{{ $_ := set $collect "check" . }}{{ end }}
+        holoscope.io/collect: {{ toJson $collect | quote }}
         holoscope.io/files: {{ toJson $h.files | sha256sum | trunc 12 | quote }}  # changed files restart the honeypot
     spec:
       affinity:

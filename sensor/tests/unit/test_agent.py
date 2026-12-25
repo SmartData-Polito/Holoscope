@@ -106,6 +106,16 @@ class Sources(unittest.TestCase):
         (found,), refused = cluster.sources([pod("web", "10.42.0.9", deletionTimestamp="5")])
         self.assertEqual((found["output"], found["logs"], found["files"], found["ending"], refused), ("output", {}, {}, True, {}))
 
+    def test_lines_of_the_check(self):
+        lines = {"a": '"src_ip": ?"127', "output": r"^\S+ \[x\] "}
+        (found,), refused = self.declared({"logs": {"a": "/log/a"}, "check": lines})
+        self.assertEqual((refused, found["check"]), ({}, lines))
+        self.assertEqual(cluster.sources([pod("web", "10.42.0.9")])[0][0]["check"], {})
+        for value in ({"check": {"other": "x"}}, {"check": {"output": ""}}, {"check": {"output": "x" * 201}}, {"check": {"output": "("}},
+                      {"check": {"output": 5}}, {"check": ["output"]}, {"check": "output"}, {"check": {"c": "x"}, "files": {"c": "/log"}}):
+            (found,), refused = self.declared(value)
+            self.assertEqual((len(refused), found["check"]), (1, {}), value)
+
     def test_invalid_declarations_are_refused_and_the_output_remains(self):
         for value in ("{", "[]", "1", {"other": 1}, {"logs": {"a": "/etc/passwd"}}, {"logs": {"a": "/log"}}, {"logs": {"a": "/logs/a"}},
                       {"logs": {"a": "/log/../etc/passwd"}}, {"logs": {"a": "log/a"}}, {"logs": {"a": "/log//a"}}, {"logs": {"a": "/etc/app/a"}},
@@ -437,6 +447,27 @@ class Agent(unittest.TestCase):
         self.assertNotIn("10.42.0.7", "".join(self.host.rules))
         self.assertNotIn("203.0.113.0/26", "".join(self.host.rules))
         self.assertEqual(self.events("experiment-ended"), [{"event": "experiment-ended", "honeypot": "web"}])
+
+    def test_each_day_states_its_experiments(self):
+        day = 20_000 * 86400
+        self.permissions(day + 5)
+        self.assertEqual(self.events("experiments"), [{"event": "experiments", "honeypots": ["cowrie", "web"]}])
+        self.permissions(day + 86399)
+        images = {p["status"]["podIP"]: p["spec"]["containers"][0]["image"] for p in self.host.pods}
+        self.assertEqual([(e["honeypot"], e["image"]) for e in self.events("experiment")],
+                         [("cowrie", images["10.42.0.9"]), ("web", images[self.events("experiment")[1]["pod"]])])
+        self.assertEqual(images["10.42.0.9"], f"registry.example/cowrie@sha256:{'0' * 64}")
+        self.host.experiments.pop()
+        self.host.pods.pop()
+        self.permissions(day + 86400)
+        self.assertEqual(self.events("experiments")[1:], [{"event": "experiments", "honeypots": ["cowrie"]}])
+        self.assertEqual([e["honeypot"] for e in self.events("experiment")], ["cowrie", "web", "cowrie"])
+        self.assertEqual(self.events("experiment")[0], self.events("experiment")[2])
+        self.assertEqual(self.events("experiment-ended"), [{"event": "experiment-ended", "honeypot": "web"}])
+        self.host.experiments.pop()
+        self.host.pods.pop()
+        self.permissions(day + 2 * 86400)
+        self.assertEqual(self.events("experiments")[2:], [{"event": "experiments", "honeypots": []}])
 
     def test_a_refused_experiment_gets_nothing(self):
         self.host.experiments[1] = experiment("web", "192.88.99.0/26")

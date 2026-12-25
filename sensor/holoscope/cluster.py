@@ -13,6 +13,7 @@ from .config import ConfigError
 LABEL = "holoscope.io/experiment"
 COLLECT = "holoscope.io/collect"
 NAME = r"[a-z0-9]([a-z0-9-]{0,38}[a-z0-9])?"
+EXPRESSION = 200  # longest regular expression for the lines of a check
 
 
 @dataclass
@@ -23,6 +24,7 @@ class Honeypot:
     ports: list = field(default_factory=list)  # (protocol, first public port, last one, port of the pod)
     brakes: dict = None
     pod: str = ""      # address of the ready pod
+    image: str = ""    # of this pod
     refused: str = ""  # why the sensor does not apply the experiment
     status: dict = field(default_factory=dict)  # as the cluster has it
 
@@ -109,6 +111,7 @@ def networks(sensor, wanted):
 def read(sensor, experiments, pods):
     """Return the honeypots and {experiment: pod addresses}. The oldest experiment keeps an address that two of them have."""
     addresses = pod_addresses(pods)
+    images = {p.get("status", {}).get("podIP"): p["spec"]["containers"][0].get("image", "") for p in pods}
     ceiling = brakes.ceilings(sensor.ceiling)
     honeypots, claims = [], []
     for item in sorted(experiments, key=lambda e: (e["metadata"]["creationTimestamp"], e["metadata"]["name"])):
@@ -131,6 +134,7 @@ def read(sensor, experiments, pods):
         h.nets, h.ports, h.brakes = nets, wanted, limits
         ready = [a for not_ready, a in addresses.get(h.name, []) if not not_ready]
         h.pod = ready[0] if ready else ""
+        h.image = images.get(h.pod, "")
     return honeypots, {name: [a for _, a in found] for name, found in addresses.items()}
 
 
@@ -138,17 +142,22 @@ def declared(spec, text):
     """Return the sources of a pod, with the volume that contains each path."""
     try:
         wanted = json.loads(text)
-        unknown = set(wanted) - {"output", "logs", "files"}
+        unknown = set(wanted) - {"output", "logs", "files", "check"}
         if unknown:
             raise ConfigError(f"unknown: {', '.join(sorted(unknown))}")
         output, logs, files = wanted.get("output", "output"), wanted.get("logs", {}), wanted.get("files", {})
+        check = wanted.get("check", {})
         names = [output, *logs]
         if len(set(names)) < len(names) or not all(re.fullmatch("[a-z0-9]{1,20}", n) for n in [*names, *files]):
             raise ConfigError("a source needs a name of its own, of lower case letters and digits")
+        if set(check) - set(names) or not all(isinstance(e, str) and 0 < len(e) <= EXPRESSION for e in check.values()):
+            raise ConfigError(f"the lines of the check have the output or a log, and an expression of up to {EXPRESSION} characters")
+        for expression in check.values():
+            re.compile(expression.encode())
         paths = {p: p.split("/")[1:] for p in [*logs.values(), *files.values()]}
         if not all(p.startswith("/") and not {"", ".", ".."} & set(parts) for p, parts in paths.items()):
             raise ConfigError("a path begins with / and has no empty part, . or ..")
-    except (ValueError, TypeError, AttributeError) as e:
+    except (ValueError, TypeError, AttributeError, re.error) as e:
         raise ConfigError(f"invalid: {e}") from None
     volumes = {v["name"] for v in spec.get("volumes", []) if "emptyDir" in v}
     mounts = {tuple(m["mountPath"].split("/")[1:]): m["name"] for m in spec["containers"][0].get("volumeMounts", [])
@@ -161,15 +170,17 @@ def declared(spec, text):
             raise ConfigError(f"{path} is not below a writable directory")
         return {"volume": mounts[tuple(mount)], "path": parts[len(mount):]}
 
-    return {"output": output, "logs": {n: place(p, 1) for n, p in logs.items()}, "files": {n: place(p, 0) for n, p in files.items()}}
+    return {"output": output, "logs": {n: place(p, 1) for n, p in logs.items()}, "files": {n: place(p, 0) for n, p in files.items()},
+            "check": check}
 
 
 def sources(pods):
     """Return what each pod records, for the service in logs.py, and {experiment: reason} of refused declarations.
 
-    The declaration is {"output": NAME, "logs": {NAME: PATH}, "files": {NAME: PATH}}: the name for the container output,
-    log files, and directories with captured files. Every setting is optional. The paths are in volumes of the pod. A pod
-    has its declaration itself, because it still writes when its experiment is already removed.
+    The declaration is {"output": NAME, "logs": {NAME: PATH}, "files": {NAME: PATH}, "check": {NAME: EXPRESSION}}: the name
+    for the container output, log files, directories with captured files, and for a log or the output the regular
+    expression of the lines that the check of the honeypot causes. Every setting is optional. The paths are in volumes of
+    the pod. A pod has its declaration itself, because it still writes when its experiment is already removed.
     """
     found, refused = [], {}
     for p in sorted(pods, key=lambda p: p["metadata"]["name"]):

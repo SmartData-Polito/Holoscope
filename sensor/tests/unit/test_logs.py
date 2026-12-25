@@ -58,6 +58,20 @@ class Lines(unittest.TestCase):
         self.assertEqual([found[0], found[3]], [b'{"a":1}', b'{"b":"c"}'])
         self.assertEqual([json.loads(e) for e in found[1:3]], [{"@timestamp": STAMP, "stream": "stderr", "text": t} for t in ("oops", "warning")])
 
+    def test_lines_can_be_left_out(self):
+        def skip(line):
+            return line.startswith(b"check")
+        used, entries = logs.file_lines(b'{"a":1}\ncheck 1\n{"b":2}\ncheck', "T", False, skip)
+        self.assertEqual((used, list(entries)), (24, [b'{"a":1}', b'{"b":2}']))
+        data = record('{"a":1}') + record("check 1", "stderr") + record("che", tag="P") + record("ck 2") + record('{"b":2}') + b"check 3\n"
+        self.assertEqual(logs.output_lines(data, "T", False, skip), (len(data), [b'{"a":1}', b'{"b":2}']))
+        seen = []
+        data = record("che", tag="P") + record("check 9", "stderr")  # a line is open: no byte is used and no line is examined
+        self.assertEqual((logs.output_lines(data, "T", False, lambda line: seen.append(line) or True), seen), ((0, []), []))
+        data += record("ck 2")
+        self.assertEqual((logs.output_lines(data, "T", False, lambda line: seen.append(line) or True), seen),
+                         ((len(data), []), [b"check 9", b"check 2"]))
+
     def test_an_open_line_waits_for_its_end(self):
         data = record('{"a":1}') + record('{"b":', tag="P") + record("warning", "stderr")
         self.assertEqual(logs.output_lines(data, "T", False), (len(record('{"a":1}')), [b'{"a":1}']))
@@ -157,6 +171,34 @@ class Collection(unittest.TestCase):
 
     def named(self, event):
         return [e for e in self.events if e["event"] == event]
+
+    def test_lines_of_the_check_are_left_out_and_counted(self):
+        self.add_pod("u2", check={"events": '"src_ip": ?"127\\.0\\.0\\.1"', "output": r"^\S+ \[[^\]]+,127\.0\.0\.1\] "})
+        client = b'{"src_ip":"198.51.100.7","input":"echo \\"src_ip\\":\\"127.0.0.1\\""}\n'
+        self.log(b'{"src_ip":"127.0.0.1","eventid":"connect"}\n' + client + b'{"src_ip": "127.0.0.1","eventid":"closed"}\n')
+        self.append(f"{self.container}/0.log", record("T [ssh,1,127.0.0.1] New connection") + record("T [ssh,2,198.51.100.7] CMD: [ssh,1,127.0.0.1] x")
+                    + record("T [HoneyPot", tag="P") + record("SSHTransport,0,127.0.0.1] connection lost"))
+        self.service.round(HOUR + 5)
+        self.assertEqual(self.named("check-lines"), [])
+        self.service.round(HOUR + 3600)
+        self.assertEqual(self.ready()["web-events-20261220T180005Z.jsonl"], client)
+        self.assertEqual([json.loads(line)["text"] for line in self.ready()["web-output-20261220T180005Z.jsonl"].splitlines()],
+                         ["T [ssh,2,198.51.100.7] CMD: [ssh,1,127.0.0.1] x"])
+        self.assertEqual(self.named("check-lines"), [{"event": "check-lines", "honeypot": "web", "source": "events", "lines": 2},
+                                                     {"event": "check-lines", "honeypot": "web", "source": "output", "lines": 2}])
+        self.assertEqual([(e["source"], e["lines"]) for e in self.named("log-file")], [("events", 1), ("output", 1)])
+        self.service.round(HOUR + 7200)
+        self.assertEqual(len(self.named("check-lines")), 2)
+
+    def test_counted_lines_of_the_check_are_reported_after_a_failure(self):
+        self.add_pod("u2", check={"events": "^check"})
+        self.log(b"check\n{}\ncheck\n")
+        self.service.round(HOUR + 5)
+        self.service = self.start()  # the former run has not stopped
+        self.service.round(HOUR + 6)
+        self.assertEqual(self.named("check-lines"), [{"event": "check-lines", "honeypot": "web", "source": "events", "lines": 2}])
+        self.service.stop()
+        self.assertEqual(len(self.named("check-lines")), 1)
 
     def test_lines_of_an_hour_are_in_one_file(self):
         self.log(b'{"n":1}\n')

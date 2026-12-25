@@ -22,8 +22,13 @@ collect:
     tty: /cowrie/cowrie-git/var/lib/cowrie/tty
 # The check passes without a connection while Cowrie has written to its log in the last 5 minutes. After this time it
 # connects to the SSH port on loopback and expects the banner. Cowrie records this connection with the source 127.0.0.1,
-# as the events cowrie.session.connect and cowrie.session.closed, and in five lines of its output.
+# as the events cowrie.session.connect and cowrie.session.closed, and in five lines of its output. The sensor leaves out
+# these two events and the three lines of the output that name this source. Two lines of the output remain: every
+# connection causes them, and they name no client. Other events and lines of a session from 127.0.0.1 are stored.
 check:
+  lines:
+    events: '^(?=.*"src_ip": ?"127\.0\.0\.1")(?=.*"eventid": ?"cowrie\.session\.(connect|closed)")'
+    output: '^\S+ \[[^\]]+,127\.0\.0\.1\] (New connection: |[Cc]onnection lost)'
   command:
     - /cowrie/cowrie-env/bin/python3
     - -ISc
