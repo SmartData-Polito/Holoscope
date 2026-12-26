@@ -21,6 +21,7 @@ for state in .lab ".lab${HOLOSCOPE_LAB:-}"; do
   ln -sfn "$root/$state" "$former/$state"
 done
 cp "$root/release/images.sh" "$former/release/images.sh"
+rm -rf "$root/.lab${HOLOSCOPE_LAB:-}/persona"  # each release records one in its own format
 
 "$here/lab.sh" down
 "$here/lab.sh" reset internet controller sensor-1 sensor-2

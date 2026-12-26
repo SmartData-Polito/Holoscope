@@ -72,7 +72,7 @@ One program, `sensor/holoscope`, has all functions of the sensor. It runs in thr
 | `capture` | systemd service `holoscope-capture` | Records packets and connections, from the start of the sensor, without the cluster |
 
 These parts are on the host, installed by the playbook, because they work before the cluster or without it: the fixed rules,
-the tunnel, the captured addresses, the capture, SSH and K3s.
+the tunnel, the captured addresses, the capture, the [telemetry](telemetry.md), SSH and K3s.
 
 ### Checks
 
@@ -84,6 +84,7 @@ the controller.
 | Honeypot | The command `check` of its definition, inside the pod, every 30 seconds. The responder and WordPress connect to each of their ports on loopback. The program closes such a connection at once and writes no event. Cowrie passes while its log has changed in the last 5 minutes, and otherwise shows its SSH banner on loopback | The kubelet restarts the container after 3 failed checks in a row. A check that has not ended after 10 seconds has failed. The pod, its volumes and its address stay |
 | `agent`, `logs` | The time since the main loop has ended a round, every 30 seconds. The check fails above 3 minutes | As for a honeypot |
 | `holoscope-capture` | The main loop reports each round to systemd | systemd ends the service after 5 minutes without a report, and starts it 5 seconds later |
+| `holoscope-telemetry` | The main loop reports each round to systemd | As for the capture. The next start continues after the last line |
 | K3s | The end of its process | systemd starts it 5 seconds later |
 
 A check that the runtime cannot start counts as no result: the kubelet writes an event of the cluster and tries again

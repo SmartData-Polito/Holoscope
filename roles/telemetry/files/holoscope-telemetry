@@ -1,0 +1,882 @@
+#!/usr/bin/env python3
+"""Record the state, the logs and the changes of this machine: its telemetry.
+
+Usage: holoscope-telemetry [CONFIG]      default: /etc/holoscope/telemetry.json
+
+The program writes a file of JSON lines, and moves it to ready/ in its directory every "seconds" (default 180). The controller
+fetches the files from there. docs/telemetry.md describes the lines. The field "stream" of a line is
+
+  file        the first line: number of the file, and the SHA-256 of the file before it
+  metrics     state of the machine, once a minute
+  inventory   ports, accounts, keys, programs, rules: once an hour, and after a change
+  logins      lines of the journal about logins and changes of the user
+  journal     all other lines of the journal
+  events      events of Holoscope on a sensor
+  audit       requests to the API of the cluster, on the controller
+
+The number and the checksum make a file visible that is missing, or that was changed after the next one. A state file has the
+positions in the logs and the length of the current file: a restart, also after a power failure, continues without a loss.
+
+The program limits itself. A stream has a number of bytes for each day (DAY), of which a tenth can come at once. Lines above
+it, and all logs while more than "waiting_bytes" wait for the controller, are counted in the field "left_out" of the metrics. The
+metrics are always recorded.
+"""
+import base64
+import ctypes
+import glob
+import grp
+import hashlib
+import http.client
+import itertools
+import json
+import os
+import pwd
+import re
+import shutil
+import signal
+import socket
+import ssl
+import stat
+import subprocess
+import sys
+import time
+
+STAMP = "%Y%m%dT%H%M%SZ"
+SAMPLE = 60           # seconds between two metrics
+CHECK = 300           # seconds between two examinations of the inventory, and at most two files
+REPEAT = 3600         # seconds after which an unchanged inventory is written again
+SAVE = 5              # seconds between two writes of the state
+PIECE = 1 << 20       # bytes of one log that a round reads
+LINE = 60_000         # bytes of a line. A longer one is cut
+MESSAGE = 4096        # characters of a message of the journal
+TIMEOUT = 20          # seconds of a command
+FEW = 200             # entries of a list
+HASHED = 256 << 20    # bytes of the largest file that gets a checksum
+FILES = 300           # files of one pattern that get a checksum
+ENTRIES = 20_000      # files of one directory that are counted
+PARTS = 20            # lines of one inventory
+DAILY = 86400
+STATE = 16 << 20      # bytes of a state file of the collection
+DAY = {"journal": 90 << 20, "logins": 20 << 20, "events": 50 << 20, "audit": 20 << 20, "inventory": 20 << 20}  # bytes of a stream in 24 hours
+
+# Fields of the journal, and their names in the telemetry
+FIELDS = {"_SYSTEMD_UNIT": "unit", "SYSLOG_IDENTIFIER": "identifier", "_PID": "pid", "_UID": "uid", "PRIORITY": "priority",
+          "SYSLOG_FACILITY": "facility", "_TRANSPORT": "transport"}
+NUMBERS = {"pid", "uid", "priority", "facility"}
+LOGINS = {4, 10}      # facilities auth and authpriv: SSH, sudo, su, PAM
+NOTIFY = os.environ.pop("NOTIFY_SOCKET", "")  # of this program only: the commands that it starts would also write to it
+CLUSTER = {"nodes": "/api/v1/nodes", "pods": "/api/v1/pods", "experiments": "/apis/holoscope.io/v1/experiments"}
+
+# Values that follow the name of a secret, and the password in an address
+WORDS = r"(?:pass(?:word|wd|phrase)?|(?-i:pwd)|secret|token|credentials?|(?:api|access|private|secret|preshared)[-_]?key)"
+NAME = rf"[\w-]{{0,40}}{WORDS}[\w-]{{0,20}}"  # sudo writes the directory as PWD=
+VALUE = r"(?:\"[^\"]*\"|'[^']*'|[^\s,;&\"']+)"
+SECRETS = [(re.compile(rf"(?i)(?<![\w-])({NAME}[\"']?\s{{0,3}}[=:]\s{{0,3}}){VALUE}"), r"\1[masked]"),
+           (re.compile(rf"(?i)(?<!\S)(-{NAME}\s{{1,3}}){VALUE}"), r"\1[masked]"),
+           (re.compile(r"(?i)\b(bearer|basic)\s+[\w.~+/=-]{8,}"), r"\1 [masked]"),
+           (re.compile(r"(\w://[^\s:/@]{0,200}:)[^\s/@]{1,500}@"), r"\1[masked]@")]
+
+HINTS = ("pass", "pwd", "secret", "token", "credential", "key", "bearer", "basic", "://")  # one of them is in each match
+
+# Programs and settings with a checksum. "**" is a directory with all below it, without the targets of links
+PATTERNS = """/usr/local/bin/** /usr/local/sbin/** /usr/local/lib/holoscope/** /opt/holoscope/*/* /etc/holoscope/*.json /etc/holoscope/*.nft
+/var/lib/dpkg/status /etc/systemd/system/** /etc/ssh/sshd_config /etc/ssh/sshd_config.d/* /etc/sudoers /etc/sudoers.d/* /etc/pam.d/* /etc/passwd /etc/group
+/etc/crontab /etc/cron.*/* /var/spool/cron/crontabs/* /etc/profile /etc/profile.d/* /etc/rc.local /etc/ld.so.preload /etc/ld.so.conf.d/*
+/etc/environment /etc/hosts /etc/resolv.conf /etc/modules-load.d/* /etc/modprobe.d/* /etc/sysctl.d/* /etc/apt/sources.list /etc/apt/sources.list.d/*
+/etc/rancher/k3s/config.yaml /etc/rancher/k3s/audit.yaml /root/.bashrc /root/.profile /root/.bash_profile /root/.ssh/rc /root/.ssh/config
+/usr/bin/sudo /usr/bin/su /usr/bin/login /usr/bin/passwd /usr/bin/ssh /usr/bin/ss /usr/bin/ps /usr/bin/journalctl /usr/bin/systemctl
+/usr/sbin/sshd /usr/lib/openssh/* /usr/sbin/nft /usr/bin/wg /usr/bin/dumpcap /usr/bin/tcpdump /usr/lib/systemd/systemd
+/usr/lib/systemd/systemd-journald /usr/lib/x86_64-linux-gnu/security/pam_*.so""".split()
+
+
+def utc(seconds):
+    whole = int(seconds)
+    return time.strftime("%Y-%m-%dT%H:%M:%S", time.gmtime(whole)) + f".{int((seconds - whole) * 1000):03d}Z"
+
+
+def sync(path):
+    descriptor = os.open(path, os.O_RDONLY)
+    os.fsync(descriptor)
+    os.close(descriptor)
+
+
+def run(*command):
+    """Return the output of a command. A command that fails or does not end raises."""
+    r = subprocess.run(command, stdin=subprocess.DEVNULL, capture_output=True, text=True, errors="replace", timeout=TIMEOUT)
+    if r.returncode:
+        raise OSError(f"{command[0]}: {r.stderr.strip()[:200] or r.returncode}")
+    return r.stdout
+
+
+def content(path, limit=1 << 20):
+    """Return the beginning of a regular file, None if there is none. A user of the machine can place a pipe or a link there."""
+    try:
+        descriptor = os.open(path, os.O_RDONLY | os.O_NONBLOCK | os.O_NOCTTY)
+    except OSError:
+        return None
+    with open(descriptor, "rb") as f:
+        return f.read(limit) if stat.S_ISREG(os.fstat(descriptor).st_mode) else None
+
+
+def text(path, default=""):
+    data = content(path)
+    return default if data is None else data.decode("utf-8", "replace").strip()
+
+
+def tree(folder):
+    """Yield the files and links below a directory. It does not follow links."""
+    for path, folders, names in os.walk(folder):
+        for name in names + [f for f in folders if os.path.islink(os.path.join(path, f))]:
+            yield os.path.join(path, name)
+
+
+def mask(message):
+    lower = message.lower()
+    if not any(word in lower for word in HINTS):  # most lines, and faster than the patterns
+        return message
+    for pattern, value in SECRETS:
+        message = pattern.sub(value, message)
+    return message
+
+
+def encode(line):
+    """Return a line as JSON. One above LINE keeps its beginning, as text, and states that it is cut."""
+    data = json.dumps(line, separators=(",", ":")).encode()
+    if len(data) > LINE:
+        short = {k: line[k] for k in ("@timestamp", "stream", "service", "event") if k in line}
+        data = json.dumps({**short, "cut": True, "bytes": len(data), "text": data[:LINE // 4].decode()}, separators=(",", ":")).encode()
+    return data
+
+
+class Allowance:
+    """Bytes that a stream may write: "day" in 24 hours, and a tenth of it at once."""
+
+    def __init__(self, day):
+        self.rate, self.most, self.left, self.time = day / DAILY, day / 10, day / 10, time.monotonic()
+
+    def take(self, size):
+        now = time.monotonic()
+        self.left, self.time = min(self.left + (now - self.time) * self.rate, self.most), now
+        if size > self.left:
+            return False
+        self.left -= size
+        return True
+
+
+class Chain:
+    """The files. The state has the number and the checksum of the last one, and the length of the current one."""
+
+    def __init__(self, directory, header, state):
+        self.path, self.ready, self.header = os.path.join(directory, "active", "telemetry.jsonl"), os.path.join(directory, "ready"), header
+        self.chain, self.number, self.former = state.get("chain") or os.urandom(8).hex(), state.get("number", 0), state.get("former")
+        self.file, self.digest, self.bytes = None, None, 0
+        length, self.start = state.get("bytes", 0), state.get("start", 0)
+        present = os.path.exists(self.path)
+        if length and present:
+            self.finish_former(length)
+        elif length:  # moved to ready/ before the end of the former run
+            self.former = state["digest"]
+        elif present:
+            os.remove(self.path)  # nothing of it is confirmed
+
+    def finish_former(self, length):
+        """Complete the file of an earlier run. The lines behind the confirmed length are read again from their source."""
+        os.truncate(self.path, min(length, os.path.getsize(self.path)))
+        with open(self.path, "rb") as f:
+            self.former = hashlib.file_digest(f, "sha256").hexdigest()
+        self.move()
+
+    def move(self):
+        """Give the file its name. After the loss of the state, a file with the same number can exist."""
+        def name():
+            return os.path.join(self.ready, f"telemetry-{time.strftime(STAMP, time.gmtime(self.start))}-{self.number:08d}.jsonl")
+        while os.path.exists(name()):
+            self.start += 1
+        os.rename(self.path, name())
+        sync(self.ready)
+
+    def write(self, data):
+        if self.file is None:
+            self.number, self.start, self.bytes, self.digest = self.number + 1, int(time.time()), 0, hashlib.sha256()
+            self.file = open(self.path, "wb")
+            self.append(encode({"@timestamp": utc(time.time()), "stream": "file", **self.header, "chain": self.chain, "number": self.number,
+                                "former": self.former}))
+        self.append(data)
+
+    def append(self, data):
+        self.file.write(data + b"\n")
+        self.digest.update(data + b"\n")
+        self.bytes += len(data) + 1
+
+    def state(self):
+        """Write the lines to the disk, and return what a later run needs."""
+        found = {"chain": self.chain, "number": self.number, "former": self.former}
+        if self.file:
+            self.file.flush()
+            os.fsync(self.file.fileno())
+            found.update(bytes=self.bytes, digest=self.digest.hexdigest(), start=self.start)
+        return found
+
+    def close(self):
+        """Move the file, whose length and checksum the state has, to ready/."""
+        self.file.close()
+        self.former, self.file = self.digest.hexdigest(), None
+        self.move()
+
+
+class Journal:
+    """Follows the journal of the machine, from the position after the last line that the state has. Without a position it
+    begins at a time: the first start of the program, or the last line."""
+
+    def __init__(self, cursor, begin):
+        self.begin = begin  # seconds
+        self.cursor, self.process, self.rest, self.begun, self.failures = cursor, None, b"", 0, 0
+        self.lost, self.skip = "", False  # what is reported, and whether the rest of a line is left out
+        self.more = False  # whether the last read has found so much that more waits
+
+    def start(self):
+        begin = ["--after-cursor", self.cursor] if self.cursor else ["--since", f"@{self.begin}"]
+        # Without --all a message of more than 4096 bytes is absent.
+        self.process = subprocess.Popen(["journalctl", "--follow", "--no-tail", "--quiet", "--all", "--output=json",
+                                         f"--output-fields={','.join(['MESSAGE', *FIELDS])}", *begin],
+                                        stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, pipesize=PIECE)
+        os.set_blocking(self.process.stdout.fileno(), False)
+        self.rest, self.skip, self.begun = b"", False, time.monotonic()
+
+    def lines(self):
+        """Return the new lines, up to PIECE bytes."""
+        if self.process is None:
+            if time.monotonic() - self.begun < 10 and self.begun:
+                return []
+            self.start()
+        blocks, size = [self.rest], 0
+        while size < PIECE:
+            try:
+                block = os.read(self.process.stdout.fileno(), 1 << 16)
+            except BlockingIOError:
+                break
+            if not block:
+                self.ended()
+                break
+            blocks.append(block)
+            size += len(block)
+        self.more = size >= PIECE // 4
+        *lines, self.rest = b"".join(blocks).split(b"\n")
+        if self.skip and lines:
+            lines, self.skip = lines[1:], False
+        if self.skip or len(self.rest) > PIECE:  # a program can send a message of many megabytes
+            self.rest, self.skip, self.lost = b"", True, f"a line above {PIECE} bytes is left out"
+        return lines
+
+    def ended(self):
+        """journalctl has ended. It starts again after a pause, and without its position if it failed three times at once."""
+        self.lost = "journalctl has ended"
+        quick = time.monotonic() - self.begun < 10
+        self.failures = self.failures + 1 if quick else 0
+        if self.failures >= 3:
+            self.cursor, self.failures = None, 0
+        self.process.wait()
+        self.process.stdout.close()
+        self.process = None
+
+    def stop(self):
+        if self.process:
+            self.process.kill()
+            self.process.wait()
+
+
+def journal_line(o, boot):
+    """Return the line of the telemetry for an entry of the journal."""
+    e = {"@timestamp": utc(int(o["__REALTIME_TIMESTAMP"]) / 1e6), "stream": "journal"}
+    for field, name in FIELDS.items():
+        value = o.get(field)
+        if isinstance(value, list):  # a program can give a field several times
+            value = value[0]
+        if value is not None:
+            e[name] = int(value) if name in NUMBERS and re.fullmatch(r"\d{1,10}", str(value)) else str(value)[:200]
+    message = o.get("MESSAGE", "")
+    if isinstance(message, list) and all(isinstance(b, int) for b in message):  # bytes that are no text
+        message = bytes(b & 255 for b in message).decode("utf-8", "backslashreplace")
+    message = str(message or "")
+    e.update({"message": mask(message[:MESSAGE])}, **({"cut": True} if len(message) > MESSAGE else {}))
+    if e.get("facility") in LOGINS:
+        e["stream"] = "logins"
+    if o.get("_BOOT_ID") != boot:
+        e["boot"] = o.get("_BOOT_ID")
+    return e
+
+
+class Log:
+    """The new lines of a log that another program writes: the events of a day, or the record of the API. The program replaces
+    the file, and can keep the former one under another name."""
+
+    def __init__(self, path, state):
+        self.path, self.file, self.inode, self.offset, self.rest, self.lost = path, None, None, 0, b"", ""
+        present = self.present()
+        if not state:  # the first run begins at the end
+            self.open(present, os.path.getsize(present) if present else 0)
+        elif state["inode"]:
+            folder = os.path.dirname(present or self.path)
+            same = [e.path for e in os.scandir(folder) if e.inode() == state["inode"]] if os.path.isdir(folder) else []
+            if same and self.open(same[0], state["offset"]):
+                return
+            self.lost = "the former file is gone"
+
+    def present(self):
+        """The present file: the path, or the file of this day in UTC in a directory."""
+        path = os.path.join(self.path, time.strftime("%Y%m%d.jsonl", time.gmtime())) if os.path.isdir(self.path) else self.path
+        return path if os.path.exists(path) else None
+
+    def open(self, path, offset=0):
+        if not path:
+            return False
+        try:
+            descriptor = os.open(path, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK | os.O_NOCTTY)
+        except OSError as e:
+            self.lost = str(e)
+            return False
+        if not stat.S_ISREG(os.fstat(descriptor).st_mode):
+            os.close(descriptor)
+            self.lost = "not a regular file"
+            return False
+        self.file, self.inode, self.offset, self.rest = open(descriptor, "rb", buffering=0), os.fstat(descriptor).st_ino, offset, b""
+        self.file.seek(offset)
+        return True
+
+    def read(self):
+        if os.fstat(self.file.fileno()).st_size < self.offset + len(self.rest):
+            self.lost, self.offset, self.rest = "the file is shorter than before", 0, b""
+            self.file.seek(0)
+        data = self.rest + (self.file.read(PIECE) or b"")
+        *lines, self.rest = data.split(b"\n")
+        if len(self.rest) > PIECE:  # no log has such a line
+            lines, self.rest = [*lines, self.rest], b""
+        self.offset += len(data) - len(self.rest)
+        return lines
+
+    def lines(self):
+        """Return the new complete lines. A file that has been replaced is read to its end first."""
+        if self.file is None and not self.open(self.present()):
+            return []
+        lines = self.read()
+        if not lines:
+            path = self.present()
+            if path and os.stat(path, follow_symlinks=False).st_ino != self.inode:
+                lines = self.read()  # what arrived before the replacement
+                if not lines:
+                    self.file.close()
+                    self.file = None
+                    lines = self.read() if self.open(path) else []
+        return lines
+
+    def state(self):
+        return {"inode": self.inode, "offset": self.offset}
+
+
+class Machine:
+    """Reads the state of the machine. Every part can fail alone, and its error is part of the result."""
+
+    def __init__(self, config):
+        self.config, self.sums = config, {}
+
+    def collect(self, parts):
+        """Return {name: result} of the functions, and {name: error} of those that failed."""
+        found, errors = {}, {}
+        for name, function in parts.items():
+            try:
+                found[name] = function()
+            except (OSError, ValueError, LookupError, TypeError, subprocess.SubprocessError, http.client.HTTPException) as e:
+                errors[name] = f"{type(e).__name__}: {e}"[:200]
+        return {**found, **({"errors": errors} if errors else {})}
+
+    # Metrics
+
+    def metrics(self):
+        c = self.config
+        parts = {"uptime": lambda: float(text("/proc/uptime").split()[0]), "load": lambda: [float(v) for v in text("/proc/loadavg").split()[:3]],
+                 "processes": lambda: int(text("/proc/loadavg").split()[3].split("/")[1]), "cpu": self.cpu, "pressure": self.pressure,
+                 "memory": self.memory, "disk": self.disk, "io": self.io, "network": self.network, "clock": self.clock,
+                 "units": self.units, "failed": self.failed}
+        if os.path.exists("/proc/sys/net/netfilter/nf_conntrack_count"):
+            parts["connections"] = lambda: {n: int(text(f"/proc/sys/net/netfilter/nf_conntrack_{n}")) for n in ("count", "max")}
+        if c.get("tunnel"):
+            parts["tunnel"] = self.tunnel
+        if c.get("folders"):
+            parts["folders"] = self.folders
+        if c.get("collection"):
+            parts["collection"] = self.collection
+        if c.get("upload"):
+            parts["upload"] = self.upload
+        if c.get("cluster"):
+            parts["cluster"] = self.cluster
+        return self.collect(parts)
+
+    @staticmethod
+    def cpu():
+        """Seconds of all processors since the start of the machine."""
+        ticks = os.sysconf("SC_CLK_TCK")
+        values = [int(v) / ticks for v in text("/proc/stat").split("\n", 1)[0].split()[1:9]]
+        return {"processors": os.cpu_count(), **dict(zip(("user", "nice", "system", "idle", "iowait", "irq", "softirq", "steal"), values))}
+
+    @staticmethod
+    def pressure():
+        """Percent of the last minute in which programs waited."""
+        return {n: float(re.search(r"some .*avg60=([\d.]+)", text(f"/proc/pressure/{n}"))[1]) for n in ("cpu", "memory", "io")
+                if os.path.exists(f"/proc/pressure/{n}")}
+
+    @staticmethod
+    def memory():
+        values = {k: int(v.split()[0]) * 1024 for k, v in (line.split(":") for line in text("/proc/meminfo").splitlines())}
+        return {name: values[key] for name, key in (("total", "MemTotal"), ("available", "MemAvailable"), ("swap", "SwapTotal"), ("swap_free", "SwapFree"))}
+
+    def disk(self):
+        found, seen = {}, set()
+        for path in self.config["disks"]:
+            if os.path.isdir(path) and (device := os.stat(path).st_dev) not in seen:
+                seen.add(device)
+                s = os.statvfs(path)
+                found[path] = {"size": s.f_blocks * s.f_frsize, "free": s.f_bavail * s.f_frsize, "files": s.f_files, "files_free": s.f_favail}
+        return found
+
+    @staticmethod
+    def io():
+        """Bytes, and milliseconds in use, of each disk since the start of the machine."""
+        found = {}
+        for line in text("/proc/diskstats").splitlines():
+            v = line.split()
+            if os.path.exists(f"/sys/block/{v[2]}/device"):
+                found[v[2]] = {"read": int(v[5]) * 512, "written": int(v[9]) * 512, "busy_ms": int(v[12])}
+        return found
+
+    @staticmethod
+    def network():
+        """Counters of the interfaces, without those of single pods."""
+        names = ("received", "received_packets", "received_errors", "received_dropped")
+        sent = ("sent", "sent_packets", "sent_errors", "sent_dropped")
+        found = {}
+        for line in text("/proc/net/dev").splitlines()[2:]:
+            name, values = line.split(":")
+            if (name := name.strip()) != "lo" and not name.startswith("veth"):
+                v = [int(x) for x in values.split()]
+                found[name] = {**dict(zip(names, v[:4])), **dict(zip(sent, v[8:12]))}
+        return found
+
+    @staticmethod
+    def clock():
+        """Whether the kernel has a synchronized clock, and its largest error."""
+        class Timex(ctypes.Structure):
+            _fields_ = [("modes", ctypes.c_uint), ("offset", ctypes.c_long), ("freq", ctypes.c_long), ("maxerror", ctypes.c_long),
+                        ("esterror", ctypes.c_long), ("status", ctypes.c_int), ("rest", ctypes.c_char * 256)]
+        t = Timex()
+        if ctypes.CDLL(None, use_errno=True).adjtimex(ctypes.byref(t)) < 0:
+            raise OSError(ctypes.get_errno(), "adjtimex")
+        return {"synchronized": not t.status & 0x40, "error_ms": t.maxerror // 1000}
+
+    def units(self):
+        wanted = {"ActiveState": "state", "SubState": "sub", "Result": "result", "NRestarts": "restarts", "ActiveEnterTimestamp": "since",
+                  "MemoryCurrent": "memory"}
+        blocks = run("systemctl", "show", "--timestamp=unix", f"--property=Id,{','.join(wanted)}", *self.config["units"]).strip().split("\n\n")
+        found = {}
+        for block in blocks:
+            values = dict(line.split("=", 1) for line in block.splitlines() if "=" in line)
+            found[values["Id"]] = {name: int(v) if (v := values[key].lstrip("@")).isdigit() and len(v) < 16 else v for key, name in wanted.items()
+                                   if values.get(key) and values[key] != "[not set]"}
+        return found
+
+    @staticmethod
+    def failed():
+        return [line.split()[0] for line in run("systemctl", "list-units", "--failed", "--plain", "--no-legend").splitlines() if line.strip()][:FEW]
+
+    def tunnel(self):
+        """Handshake and bytes of each machine at the other end, by its address in the control network. No command prints a key of this machine."""
+        name, names, now = self.config["tunnel"]["interface"], self.config["tunnel"].get("names", {}), time.time()
+        peers = {}
+        for what in ("allowed-ips", "latest-handshakes", "transfer", "endpoints"):
+            for line in run("wg", "show", name, what).splitlines():
+                key, *values = line.split()
+                peers.setdefault(key, {})[what] = values
+        found = {}
+        for p in peers.values():
+            addresses = [a.split("/")[0] for a in p.get("allowed-ips", [])]
+            who = next((names[a] for a in addresses if a in names), addresses[0] if addresses else "unknown")
+            last = int(p["latest-handshakes"][0])
+            found[who] = {"handshake": int(now - last) if last else None, "received": int(p["transfer"][0]), "sent": int(p["transfer"][1]),
+                          "endpoint": p["endpoints"][0]}
+        return found
+
+    def folders(self):
+        """Number, bytes, and age of the oldest and of the last change of the files in some directories."""
+        found, now = {}, time.time()
+        for name, path in self.config["folders"].items():
+            size, times = 0, []
+            for file in itertools.islice(tree(path), ENTRIES):
+                try:
+                    s = os.lstat(file)
+                except FileNotFoundError:
+                    continue
+                size += s.st_size
+                times.append(s.st_mtime)
+            found[name] = {"files": len(times), "bytes": size, **({"oldest": int(now - min(times)), "changed": int(now - max(times))} if times else {}),
+                           **({"more": True} if len(times) >= ENTRIES else {})}
+        return found
+
+    def collection(self):
+        """The last round of the collection for each sensor."""
+        found = {}
+        for kind, folder in self.config["collection"].items():
+            for path in glob.glob(f"{glob.escape(folder)}/*.json"):
+                try:
+                    s = json.loads(content(path, STATE) or b"")
+                    result = {**{k: s.get(k) for k in ("last_success", "last_attempt", "files", "bytes")}, "problems": [str(p)[:200] for p in s["problems"][:3]]}
+                except (ValueError, LookupError, TypeError, AttributeError, RecursionError) as e:
+                    result = {"unreadable": type(e).__name__}
+                found.setdefault(os.path.basename(path)[:-5], {})[kind] = result
+        return found
+
+    def upload(self):
+        found = {}
+        for kind, path in self.config["upload"].items():
+            if os.path.exists(path):
+                s = json.loads(text(path))
+                found[kind] = {**{k: s.get(k) for k in ("time", "files", "bytes")}, "problems": [str(p)[:200] for p in s.get("problems", [])[:3]]}
+        return found
+
+    def cluster(self):
+        """Sensors, pods and experiments as the cluster sees them."""
+        c = self.config["cluster"]
+        context = ssl.create_default_context(cafile=c["ca"])
+        headers, found = {"Authorization": f"Bearer {text(c['token'])}"}, {}
+        connection = http.client.HTTPSConnection(c["host"], c["port"], timeout=10, context=context)
+        try:
+            for name, path in CLUSTER.items():
+                connection.request("GET", path, headers=headers)
+                answer = connection.getresponse()
+                body = answer.read()
+                if answer.status != 200:
+                    raise OSError(f"{path}: {answer.status}")
+                found[name] = json.loads(body)["items"]
+        finally:
+            connection.close()
+
+        def ready(o):
+            return any(c["type"] == "Ready" and c["status"] == "True" for c in o["status"].get("conditions", []))
+        return {"nodes": {n["metadata"]["name"]: {"ready": ready(n), "version": n["status"]["nodeInfo"]["kubeletVersion"]} for n in found["nodes"]},
+                "pods": {f"{p['metadata']['namespace']}/{p['metadata']['name']}": {
+                    "node": p["spec"].get("nodeName", ""), "phase": p["status"].get("phase", ""), "ready": ready(p),
+                    "restarts": sum(s["restartCount"] for s in p["status"].get("containerStatuses", []))} for p in found["pods"][:FEW]},
+                "experiments": {f"{e['metadata']['namespace']}/{e['metadata']['name']}": e.get("status", {}).get("state", "") for e in found["experiments"][:FEW]}}
+
+    # Inventory
+
+    def inventory(self):
+        return self.collect({"system": self.system, "listening": self.listening, "accounts": self.accounts, "groups": self.groups, "keys": self.keys,
+                             "files": self.files, "modules": self.modules, "rules": self.rules, "programs": self.programs, "updates": self.updates})
+
+    @staticmethod
+    def system():
+        release = dict(line.split("=", 1) for line in text("/etc/os-release").splitlines() if "=" in line)
+        return {"os": release.get("PRETTY_NAME", "").strip('"'), "kernel": os.uname().release, "host": os.uname().nodename,
+                "tainted": int(text("/proc/sys/kernel/tainted")), "command": text("/proc/cmdline")[:500]}
+
+    @staticmethod
+    def listening():
+        """Sockets that accept connections or datagrams, with the names of their programs."""
+        found = set()
+        for line in run("ss", "-Hltunp").splitlines():
+            v = line.split()
+            names = sorted(set(re.findall(r'\("([^"]*)"', line)))
+            found.add(f"{v[0]} {v[4]} {','.join(names)}".strip())
+        return sorted(found)[:FEW]
+
+    @staticmethod
+    def accounts():
+        """Accounts with a shell, and whether a password opens them. The hash of a password stays on the machine."""
+        shadow = {v[0]: v[1] for v in (line.split(":") for line in text("/etc/shadow").splitlines()) if len(v) > 1}
+        return {p.pw_name: {"uid": p.pw_uid, "shell": p.pw_shell, "password": shadow.get(p.pw_name, "x")[:1] not in ("!", "*", "x")}
+                for p in pwd.getpwall()[:1000] if p.pw_uid == 0 or not p.pw_shell.endswith(("/nologin", "/false", "/sync"))}
+
+    @staticmethod
+    def groups():
+        return {g.gr_name: sorted(g.gr_mem) for g in grp.getgrall() if g.gr_name in ("root", "sudo", "admin", "wheel", "adm", "docker", "shadow", "disk") and g.gr_mem}
+
+    @staticmethod
+    def keys():
+        """Keys that open an account over SSH: fingerprint and comment."""
+        found = {}
+        for home in sorted({p.pw_dir for p in pwd.getpwall()[:1000]}):
+            for name in ("authorized_keys", "authorized_keys2"):
+                data = content(os.path.join(home, ".ssh", name))
+                if data is None:
+                    continue
+                keys = []
+                for line in data.decode("utf-8", "replace").splitlines()[:FEW]:
+                    m = re.search(r"(?:^|\s)((?:ssh|ecdsa|sk)-[\w@.-]+) ([A-Za-z0-9+/]+={0,3})(?:\s+(.*))?$", line.strip())
+                    if m and not line.lstrip().startswith("#"):
+                        value = hashlib.sha256(base64.b64decode(m[2] + "=" * (-len(m[2]) % 4))).digest()
+                        keys.append(f"SHA256:{base64.b64encode(value).decode().rstrip('=')} {(m[3] or '')[:100]}".strip())
+                found[os.path.join(home, ".ssh", name)] = keys
+        return found
+
+    def checksum(self, path):
+        """Return the SHA-256 of a file. It is calculated again when the file has changed, and once a day."""
+        s = os.stat(path)
+        if not stat.S_ISREG(s.st_mode) or s.st_size > HASHED:
+            return f"not read, {s.st_size} bytes"
+        mark, known = (s.st_ino, s.st_size, s.st_mtime_ns, s.st_ctime_ns), self.sums.get(path)
+        if not known or known[0] != mark or time.monotonic() - known[1] > DAILY:
+            with open(path, "rb") as f:
+                known = self.sums[path] = (mark, time.monotonic(), hashlib.file_digest(f, "sha256").hexdigest())
+        return known[2]
+
+    def files(self):
+        """Checksums of programs and settings, and the targets of links."""
+        found = {}
+        for pattern in self.config.get("patterns", PATTERNS):
+            paths = tree(pattern[:-3]) if pattern.endswith("/**") else glob.iglob(pattern, include_hidden=True)
+            paths = list(itertools.islice(paths, FILES + 1))
+            if len(paths) > FILES:
+                found[pattern] = f"more than {FILES} files"
+            for path in sorted(paths[:FILES]):
+                try:
+                    if os.path.islink(path):
+                        found[path] = f"-> {os.readlink(path)}"
+                    elif not os.path.isdir(path):
+                        found[path] = self.checksum(path)
+                except OSError as e:
+                    found[path] = f"{type(e).__name__}"
+        self.sums = {p: v for p, v in self.sums.items() if p in found}
+        return found
+
+    @staticmethod
+    def modules():
+        return sorted(line.split()[0] for line in text("/proc/modules").splitlines())
+
+    @staticmethod
+    def rules():
+        """Checksum of each table of the firewall, without its counters and the elements of its sets. K3s writes its chains again
+        every 5 minutes, with other names and in another order: such a table counts without both."""
+        found = {}
+        for name, body in re.findall(r"^table (\S+ \S+) \{\n(.*?)^\}", run("nft", "-s", "-t", "list", "ruleset"), re.M | re.S):
+            if "KUBE-" in body:
+                body = "\n".join(sorted(re.sub(r"(KUBE-[A-Z-]+)-[A-Z0-9]{16}\b", r"\1", body).splitlines()))
+            found[name] = hashlib.sha256(body.encode()).hexdigest()[:32]
+        return found
+
+    @staticmethod
+    def programs():
+        """Programs that run from a temporary directory, or from a file that is deleted or replaced. Those of pods are left out."""
+        found = set()
+        for pid in filter(str.isdigit, os.listdir("/proc")):
+            try:
+                exe = os.readlink(f"/proc/{pid}/exe")
+                if exe.startswith(("/tmp/", "/var/tmp/", "/dev/shm/", "/run/user/", "/memfd:")) or exe.endswith(" (deleted)"):
+                    if "/kubepods" not in text(f"/proc/{pid}/cgroup"):
+                        found.add(f"{exe} uid={os.stat(f'/proc/{pid}').st_uid}")
+            except OSError:
+                continue  # it has ended, or it is a thread of the kernel
+        return sorted(found)[:FEW]
+
+    @staticmethod
+    def updates():
+        """Times of the last update of the package lists and of the last automatic installation, and whether a restart is due."""
+        def changed(name):
+            try:
+                return utc(os.stat(f"/var/lib/apt/periodic/{name}").st_mtime)
+            except OSError:
+                return None
+        return {"lists": changed("update-success-stamp"), "installed": changed("upgrade-stamp"), "restart": os.path.exists("/run/reboot-required")}
+
+
+class Service:
+    def __init__(self, config):
+        self.config, self.directory, self.seconds = config, config["directory"], config.get("seconds", 180)
+        for name in ("active", "ready"):
+            os.makedirs(os.path.join(self.directory, name), exist_ok=True)
+        self.state_path, self.left_out, self.errors, self.full = os.path.join(self.directory, "state.json"), {}, [], False
+        try:
+            with open(self.state_path, encoding="utf-8") as f:
+                state = json.load(f)
+        except (FileNotFoundError, ValueError) as e:
+            state = {}
+            if isinstance(e, ValueError):
+                self.errors.append("the state is not readable, and a new chain begins")
+        self.boot = text("/proc/sys/kernel/random/boot_id").replace("-", "")
+        self.chain = Chain(self.directory, {"machine": config["machine"], "version": config["version"], "boot": self.boot}, state)
+        self.journal = Journal(state.get("cursor"), state.get("begin", int(time.time())))
+        self.logs = {name: Log(path, state.get("logs", {}).get(name)) for name, path in config.get("logs", {}).items()}
+        self.machine, self.started = Machine(config), utc(time.time())
+        self.allowances = {stream: Allowance(day) for stream, day in DAY.items()}
+        self.period, self.sampled, self.checked, self.written, self.known, self.saved = None, 0, 0, 0, None, 0
+        self.save()
+
+    def save(self):
+        state = {**self.chain.state(), "cursor": self.journal.cursor, "begin": self.journal.begin, "logs": {name: log.state() for name, log in self.logs.items()}}
+        with open(self.state_path + ".new", "w", encoding="utf-8") as f:
+            json.dump(state, f)
+            f.flush()
+            os.fsync(f.fileno())
+        os.replace(self.state_path + ".new", self.state_path)
+        sync(self.directory)
+        self.saved = time.monotonic()
+
+    def record(self, line):
+        """Write a line, or count it when its stream has used its bytes, or when it is of a log and too much waits for the controller."""
+        data = encode(line)
+        if (not self.full or line["stream"] == "inventory") and self.allowances[line["stream"]].take(len(data) + 1):
+            self.chain.write(data)
+            return
+        count = self.left_out.setdefault(line["stream"], {"lines": 0, "bytes": 0})
+        count["lines"] += 1
+        count["bytes"] += len(data) + 1
+
+    def follow_journal(self):
+        lines = self.journal.lines()
+        for data in lines:
+            try:
+                o = json.loads(data)
+                line, cursor, begin = journal_line(o, self.boot), o["__CURSOR"], int(o["__REALTIME_TIMESTAMP"]) // 1_000_000
+            except (ValueError, LookupError, TypeError) as e:
+                self.fault(f"journal: {type(e).__name__}: {e}")
+                continue
+            self.record(line)
+            self.journal.cursor, self.journal.begin = cursor, begin
+        if self.journal.lost:
+            self.fault(f"journal: {self.journal.lost}")
+            self.journal.lost = ""
+        return len(lines)
+
+    def follow_logs(self):
+        count = 0
+        for name, log in self.logs.items():
+            try:
+                lines = log.lines()
+            except OSError as e:
+                log.lost, lines = str(e), []
+            if log.lost:
+                self.fault(f"{name}: {log.lost}")
+                log.lost = ""
+            for data in filter(None, lines):
+                count += 1
+                try:
+                    o = json.loads(data)
+                    if not isinstance(o, dict):
+                        raise ValueError
+                except (ValueError, RecursionError):
+                    o = {"text": data.decode("utf-8", "backslashreplace")}
+                if name == "audit":
+                    self.record({"@timestamp": str(o.get("requestReceivedTimestamp") or utc(time.time())), "stream": "audit",
+                                 "request": {k: v for k, v in o.items() if k not in ("kind", "apiVersion", "level", "requestReceivedTimestamp")}})
+                else:
+                    self.record({"@timestamp": utc(time.time()), **o, "stream": "events", "service": name})
+        return count
+
+    def fault(self, message):
+        if message not in self.errors and len(self.errors) < 20:
+            self.errors.append(message[:300])
+
+    def sample(self):
+        """The state of the machine. "left_out" counts since "started", and "problems" are those of the last minute."""
+        line = {"@timestamp": utc(time.time()), "stream": "metrics", **self.machine.metrics(), "started": self.started, "left_out": self.left_out,
+                "waiting": {"files": self.waiting[0], "bytes": self.waiting[1], "full": self.full},
+                "lag": max(int(time.time()) - self.journal.begin, 0) if self.journal.more else 0}
+        if self.errors:
+            line["problems"], self.errors = self.errors, []
+        self.chain.write(encode(line))
+
+    def examine(self, now):
+        """Write the whole inventory at the start and once an hour, and the parts that have changed in between."""
+        found, former = self.machine.inventory(), self.known
+        changed = sorted(k for k in {**found, **(former or {})} if former is not None and found.get(k) != former.get(k))
+        reason = "start" if former is None else "hour" if now - self.written >= REPEAT else "change"
+        if reason != "change":
+            self.written = now
+        elif not changed:
+            return
+        head = {"@timestamp": utc(time.time()), "stream": "inventory", "reason": reason, "changed": changed}
+        for line in inventory_lines(head, found if reason != "change" else {k: found.get(k) for k in changed}):
+            self.record(line)
+        self.known = found
+
+    def measure(self):
+        """Look at the files that wait for the controller, and at the free space."""
+        sizes = []
+        with os.scandir(self.chain.ready) as entries:
+            for e in entries:
+                try:
+                    sizes.append(e.stat(follow_symlinks=False).st_size)
+                except FileNotFoundError:
+                    continue
+        usage = shutil.disk_usage(self.directory)
+        self.waiting = len(sizes), sum(sizes)
+        self.full = self.waiting[1] > self.config.get("waiting_bytes", 1 << 30) or usage.free < usage.total * self.config.get("reserve_percent", 10) / 100
+
+    def round(self, now, end=False):
+        """Return whether there is more to read."""
+        period = int(now) // self.seconds
+        if self.chain.file and (end or period != self.period):
+            self.save()
+            self.chain.close()
+            self.save()
+        self.period = period
+        if end:
+            return False
+        if now - self.sampled >= SAMPLE or now < self.sampled:
+            self.sampled = now - now % SAMPLE
+            self.measure()
+            self.sample()
+        if now - self.checked >= min(CHECK, 2 * self.seconds) or now < self.checked:
+            self.checked = now
+            self.examine(now)
+        count = self.follow_journal() + self.follow_logs()
+        if time.monotonic() - self.saved >= SAVE and self.chain.file:
+            self.save()
+        return self.journal.more or count > 1000
+
+    def run(self):
+        stopping = []
+        signal.signal(signal.SIGTERM, lambda *_: stopping.append(True))
+        while not stopping:
+            more = self.round(time.time())
+            alive()
+            if not more:
+                time.sleep(1)
+        self.journal.stop()
+        self.round(time.time(), end=True)
+
+
+def inventory_lines(head, found):
+    """Return the inventory as one line, or as one line for each part if it is longer than LINE. A long part is divided."""
+    if len(json.dumps({**head, **found}, separators=(",", ":"))) <= LINE:
+        return [{**head, **found}]
+    lines = []
+    for name, part in found.items():
+        pieces = [part]
+        while any(len(json.dumps(p)) > LINE - 2000 for p in pieces) and max(map(len, pieces)) > 1:
+            pieces = [half for p in pieces for half in halves(p)]
+        lines += [{**head, name: p} for p in pieces]
+    return lines if len(lines) <= PARTS else [*lines[:PARTS], {**head, "cut": True, "lines": len(lines)}]
+
+
+def halves(part):
+    items = list(part.items()) if isinstance(part, dict) else list(part)
+    middle = len(items) // 2
+    return [type(part)(items[:middle]), type(part)(items[middle:])]
+
+
+def alive():
+    """Tell systemd that the main loop runs."""
+    if NOTIFY:
+        with socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM) as s:
+            s.sendto(b"WATCHDOG=1", "\0" + NOTIFY[1:] if NOTIFY.startswith("@") else NOTIFY)
+
+
+def main():
+    if sys.argv[1:2] in (["-h"], ["--help"]):
+        print(__doc__.strip())
+        return
+    with open(sys.argv[1] if len(sys.argv) > 1 else "/etc/holoscope/telemetry.json", encoding="utf-8") as f:
+        Service(json.load(f)).run()
+
+
+if __name__ == "__main__":
+    main()

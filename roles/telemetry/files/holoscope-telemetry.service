@@ -1,0 +1,40 @@
+[Unit]
+Description=Telemetry of this machine
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/local/sbin/holoscope-telemetry
+Restart=always
+RestartSec=10s
+# The main loop reports each round. Without a report in this time systemd ends the service and starts it again.
+WatchdogSec=300s
+NotifyAccess=main
+User=holoscope-telemetry
+# It reads the journal, the accounts, the programs of all processes, the rules and the state of the tunnel, and changes nothing.
+AmbientCapabilities=CAP_DAC_READ_SEARCH CAP_NET_ADMIN CAP_SYS_PTRACE
+CapabilityBoundingSet=CAP_DAC_READ_SEARCH CAP_NET_ADMIN CAP_SYS_PTRACE
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths=/var/lib/holoscope/telemetry
+ProtectHome=read-only
+PrivateTmp=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectKernelTunables=yes
+ProtectControlGroups=yes
+ProtectHostname=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+RestrictRealtime=yes
+RestrictNamespaces=yes
+UMask=0027
+CPUQuota=5%
+MemoryMax=128M
+Nice=10
+IOSchedulingClass=idle
+# The signal to stop goes to the program alone, which ends the commands that it has started.
+KillMode=mixed
+TimeoutStopSec=60s
+
+[Install]
+WantedBy=multi-user.target

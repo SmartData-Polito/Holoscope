@@ -1,0 +1,22 @@
+[Unit]
+Description=Fetch the telemetry of all machines
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/local/sbin/holoscope-collect /etc/holoscope/collect-telemetry.json
+Restart=always
+RestartSec=30s
+User=holoscope-collect
+UMask=0007
+NoNewPrivileges=yes
+ProtectSystem=strict
+ReadWritePaths={{ telemetry_storage }} {{ telemetry_directory }}/ready
+ProtectHome=yes
+PrivateTmp=yes
+CapabilityBoundingSet=
+MemoryMax=512M
+
+[Install]
+WantedBy=multi-user.target

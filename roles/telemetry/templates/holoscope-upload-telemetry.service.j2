@@ -1,0 +1,26 @@
+[Unit]
+Description=Send the telemetry to the S3 storage
+After=network-online.target
+Wants=network-online.target
+StartLimitIntervalSec=0
+
+[Service]
+ExecStart=/usr/local/sbin/holoscope-upload /etc/holoscope/upload-telemetry.json
+Restart=always
+RestartSec=30s
+LoadCredential=s3:/etc/holoscope/s3.env
+User=holoscope-upload
+SupplementaryGroups=holoscope-collect
+StateDirectory=holoscope-upload-telemetry
+ReadWritePaths={{ telemetry_storage }}/raw
+UMask=0027
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateDevices=yes
+CapabilityBoundingSet=
+MemoryMax=256M
+
+[Install]
+WantedBy=multi-user.target

@@ -5,6 +5,7 @@ Usage: test.py [PART...]      default: all parts, in this order
   experiments   start, change and refusal of experiments
   traffic       attacks from the Internet, capture, logs, and attackers who control a honeypot
   collection    recordings and logs on their way to the storage
+  telemetry     state and logs of the machines on their way to the storage, also from a sensor that an attacker controls
   attack        an attacker who controls a sensor
   failures      stopped agent, cut tunnel, failed checks, restarts of the controller and of a sensor
   removal       end of all experiments
@@ -25,11 +26,12 @@ import collection  # noqa: E402
 import common  # noqa: E402
 import experiments  # noqa: E402
 import failures  # noqa: E402
+import telemetry  # noqa: E402
 import traffic  # noqa: E402
 import upgrade  # noqa: E402
 
-PARTS = {"experiments": experiments.run, "traffic": traffic.run, "collection": collection.run, "attack": attack.run,
-         "failures": failures.run, "removal": experiments.end}
+PARTS = {"experiments": experiments.run, "traffic": traffic.run, "collection": collection.run, "telemetry": telemetry.run,
+         "attack": attack.run, "failures": failures.run, "removal": experiments.end}
 UPGRADE = {"before-upgrade": upgrade.before, "after-upgrade": upgrade.after}
 
 

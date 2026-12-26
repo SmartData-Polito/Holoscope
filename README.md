@@ -23,6 +23,7 @@ helm upgrade --install ssh /usr/local/share/holoscope/chart -f ssh.yaml
 |---|---|
 | Controller | Server of a [K3s](https://k3s.io/) cluster, hub of the control network (WireGuard), collection and upload of the recordings |
 | Sensor | Node of the cluster at a site with unused addresses. Records the traffic and runs the honeypots in [gVisor](https://gvisor.dev/) |
+| Telemetry | State, logs and changes of each machine, sent to the storage within minutes |
 | Agent | Applies the experiments on its sensor: firewall rules with the limits of each honeypot, and the captured addresses |
 | Honeypots | [Cowrie](https://github.com/cowrie/cowrie) for SSH and Telnet, a WordPress site, and a responder for all TCP ports |
 
@@ -54,6 +55,7 @@ helm upgrade --install ssh /usr/local/share/holoscope/chart -f ssh.yaml
 | [Deployment](docs/deployment.md) | Inventory, installation, updates, operation |
 | [Containment and brakes](docs/containment.md) | Limits of the traffic, reactions, rights of a sensor, residual risks |
 | [Design](docs/design.md) | Networks, components, recordings and their formats |
+| [Telemetry](docs/telemetry.md) | State and logs of the machines, limits, and what they show about a machine under attack |
 | [Storage](docs/storage.md) | Collection of the recordings and upload to an S3 storage |
 | [WordPress honeypot](honeypots/wordpress/README.md) | Creation of a site, log format |
 | [Development](dev/README.md) | Checks, lab and releases |

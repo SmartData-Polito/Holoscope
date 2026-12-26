@@ -9,16 +9,17 @@ raw/logs/site=SITE/sensor=NAME/date=YYYY-MM-DD/EXPERIMENT-SOURCE-TIME.jsonl.zst
 raw/logs/site=SITE/sensor=NAME/date=YYYY-MM-DD/connections-TIME.jsonl.zst
 raw/events/site=SITE/sensor=NAME/date=YYYY-MM-DD/SOURCE-DATE.jsonl.zst
 raw/files/site=SITE/sensor=NAME/date=YYYY-MM-DD/SHA256.zst
+raw/telemetry/site=SITE/sensor=NAME/date=YYYY-MM-DD/telemetry-TIME-NUMBER.jsonl.zst
 ```
 
 `NAME` is the name of the sensor in the inventory, and `SITE` its place, `holoscope_site`. A sensor that moves to another
-place keeps its name and gets a new `holoscope_site`.
+place keeps its name and gets a new `holoscope_site`. Both names are `controller` for the telemetry of the controller.
 
 The files in `raw/events` and `raw/logs` have one JSON object on each line. `raw/files` has programs and other files of
 attackers, such as the downloads of Cowrie and the uploads to WordPress, named by the checksum of their content before the
-compression. [Design](design.md#recordings) describes the
-content. The packets of all addresses of a sensor are in the same files: the events `experiment` in `raw/events` state
-the honeypot of each address, see [Honeypot of an address](design.md#honeypot-of-an-address).
+compression. [Design](design.md#recordings) describes the content. The packets of all addresses of a sensor are in the same
+files: the events `experiment` in `raw/events` state the honeypot of each address, see
+[Honeypot of an address](design.md#honeypot-of-an-address).
 
 Each file is one zstd frame with a checksum. `zstd -d FILE` restores the file of the sensor, and
 `zstd -d -c FILE | tcpdump -r -` reads a recording without a copy. The releases up to 2.0.1 stored the files without
@@ -41,6 +42,11 @@ A sensor under the control of an attacker does not stop the others. The files of
 (`collect_sensor_percent`), where a file counts as 4096 bytes or more. Their number is at most 250000
 (`collect_sensor_files`). The transfers of one sensor take at most 30 minutes in each round.
 
+The [telemetry](telemetry.md) has a collection and an upload of its own, with a round every minute: the services
+`holoscope-collect-telemetry` and `holoscope-upload-telemetry`, which use the same programs. Its files are in `telemetry/`
+below `collect_directory`. They stay for one day after their delivery, and those of one machine use at most 5 % of the disk.
+The collection of the telemetry continues until 5 % of the disk are free.
+
 A file stays for `upload_keep_days` after its delivery. The disk needs room for the recordings of this time, and the share
 of one sensor for its own.
 
@@ -60,7 +66,7 @@ of one sensor for its own.
 
    ```yaml
    upload_endpoint: https://s3.example.org:443
-   upload_buckets: {raw/: recordings, raw/files/: programs}
+   upload_buckets: {raw/: recordings, raw/files/: programs, raw/telemetry/: telemetry}
    ```
 
    If `controller_forbidden` has the network of the storage, add its address and port to `controller_permitted`.

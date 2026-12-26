@@ -1,0 +1,53 @@
+# The telemetry of each machine is independent of the cluster. The controller also fetches and sends the files of all machines.
+- name: Create the user
+  ansible.builtin.user: {name: holoscope-telemetry, system: true, create_home: false, shell: /usr/sbin/nologin}
+
+- name: Create the directory of the settings
+  ansible.builtin.file: {path: "{{ item }}", state: directory, mode: "0755"}
+  loop: [/etc/holoscope, /var/lib/holoscope]
+
+- name: Create the directory of the telemetry
+  ansible.builtin.file: {path: "{{ telemetry_directory }}", state: directory, owner: holoscope-telemetry, group: "{{ telemetry_reader }}", mode: "0750"}
+
+# A new file gets the group of its directory, whose members read it and delete it after the transfer.
+- name: Create the directories of the files
+  ansible.builtin.file: {path: "{{ telemetry_directory }}/{{ item.name }}", state: directory, owner: holoscope-telemetry, group: "{{ telemetry_reader }}", mode: "{{ item.mode }}"}
+  loop: [{name: active, mode: "2750"}, {name: ready, mode: "2770"}]
+  loop_control: {label: "{{ item.name }}"}
+
+- name: Install the configuration
+  ansible.builtin.copy:
+    content: "{{ telemetry_common | combine(telemetry_controller if inventory_hostname in groups['controller'] else telemetry_sensor) | to_nice_json }}\n"
+    dest: /etc/holoscope/telemetry.json
+    mode: "0644"
+
+- name: Install the program
+  ansible.builtin.copy: {src: holoscope-telemetry, dest: /usr/local/sbin/holoscope-telemetry, mode: "0755"}
+
+- name: Install the service
+  ansible.builtin.copy: {src: holoscope-telemetry.service, dest: /etc/systemd/system/holoscope-telemetry.service, mode: "0644"}
+
+- name: Install the collection of the telemetry
+  ansible.builtin.include_tasks: controller.yml
+  when: inventory_hostname in groups['controller']
+
+- name: Start the services
+  ansible.builtin.systemd_service: {name: "{{ item }}", state: started, enabled: true, daemon_reload: true}
+  loop: "{{ telemetry_services }}"
+
+# The times of the files decide, not the changes of this run: a former run can have ended after the change of a file.
+- name: Look for files that are newer than each running service
+  ansible.builtin.shell: >-
+    find /etc/holoscope/{{ item | replace('holoscope-', '') }}.json /etc/systemd/system/{{ item }}.service
+    /usr/local/sbin/{{ item if item == 'holoscope-telemetry' else item | replace('-telemetry', '') }}
+    -newermt "$(systemctl show --timestamp=unix -P ActiveEnterTimestamp {{ item }})"
+  args: {executable: /bin/bash}
+  loop: "{{ telemetry_services }}"
+  register: telemetry_files
+  changed_when: false
+
+- name: Restart each service that is older than its files
+  ansible.builtin.systemd_service: {name: "{{ item.item }}", state: restarted}
+  loop: "{{ telemetry_files.results }}"
+  loop_control: {label: "{{ item.item }}"}
+  when: item.stdout | default('') != ''

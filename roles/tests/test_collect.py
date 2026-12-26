@@ -51,7 +51,7 @@ if request.startswith("get"):
     if fault == "short": data = data[:len(data) // 2]
     if fault == "damage": data = bytes([data[0] ^ 1]) + data[1:]
     if fault == "flood": data = data * 3
-if request == "list" and fault.startswith("{{"): data = fault.encode()
+if request.startswith("list") and fault.startswith("{{"): data = fault.encode()
 sys.stdout.buffer.write(data)
 """
 NAME = "traffic-20261220T100000Z.pcapng"
@@ -64,7 +64,7 @@ class Pair(unittest.TestCase):
         self.addCleanup(folder.cleanup)
         self.home, self.storage = os.path.join(folder.name, "sensor"), os.path.join(folder.name, "storage")
         for d in (f"{self.home}/capture/ready", f"{self.home}/capture/events", f"{self.home}/events", f"{self.home}/logs/ready",
-                  f"{self.home}/logs/files", f"{self.storage}/state"):
+                  f"{self.home}/logs/files", f"{self.home}/telemetry/ready", f"{self.storage}/state"):
             os.makedirs(d)
         self.data, self.compressed = os.urandom(3 << 20), set()  # names of the compressed files that stored() has read
         self.write(f"capture/ready/{NAME}", self.data)
@@ -81,7 +81,7 @@ class Pair(unittest.TestCase):
     def run_once(self):
         stdout, sys.stdout = sys.stdout, open(os.devnull, "w", encoding="utf-8")
         try:
-            good = self.sensor.collect()
+            good = self.sensor.once()
         finally:
             sys.stdout.close()
             sys.stdout = stdout
@@ -353,7 +353,9 @@ class Collect(Pair):
                      f"files/{'a' * 64}", "logs/Cowrie-20261220T1.jsonl", "packets/connections-20261220T1", "events-other/20261220.jsonl",
                      f"packets/{NAME}.partial", "packets/dropped-20261220.partial", "events-agent/20261220.partial",
                      "packets/traffic-20261301T100000Z.pcapng", "packets/dropped-20260230", "events-agent/00000101.jsonl",
-                     f"files/20261232-{'a' * 64}", "logs/web-99999999T1.jsonl"):
+                     f"files/20261232-{'a' * 64}", "logs/web-99999999T1.jsonl", "telemetry/telemetry-20261226T100000Z-1.jsonl",
+                     "telemetry/other-20261226T100000Z-00000001.jsonl", "telemetry/telemetry-20261226T100000Z-00000001.jsonl.partial",
+                     "telemetry/../telemetry-20261226T100000Z-00000001.jsonl", "telemetry/telemetry-20261332T100000Z-00000001.jsonl"):
             with self.assertRaises(collect.CollectError, msg=name):
                 collect.place("campus", "sensor-1", name)
         self.fault(json.dumps({"name": f"packets/{NAME}", "bytes": -1}))
@@ -488,6 +490,90 @@ class Requests(Pair):
             with self.assertRaises(collect.CollectError, msg=request):
                 self.sensor.ask(*request)
         self.assertTrue(self.at_sensor())
+
+
+class Telemetry(Pair):
+    """The second run, which fetches the telemetry into a storage of its own."""
+
+    def setUp(self):
+        super().setUp()
+        self.config = {"directory": self.storage, "reserve_percent": 0, "telemetry": True, "every": 60, "largest": 1000, "day_bytes": 2500}
+        self.sensor = self.sensor_with({**self.config, "ssh": [sys.executable, "-c", SENSOR, self.home]})
+
+    def sensor_with(self, config):
+        return collect.Sensor("sensor-1", "", "campus", config)
+
+    def add(self, number, data=b"{}\n", folder="telemetry/ready"):
+        name = f"telemetry-20261226T1000{number:02d}Z-{number:08d}.jsonl"
+        self.write(f"{folder}/{name}", data)
+        return f"raw/telemetry/site=campus/sensor=sensor-1/date=2026-12-26/{name}"
+
+    def test_only_the_telemetry_in_the_order_of_its_numbers(self):
+        names, order, fetch = [self.add(n, b"%d\n" % n) for n in (3, 1, 2)], [], self.sensor.fetch
+        self.sensor.fetch = lambda name, size: order.append(name) or fetch(name, size)
+        self.assertTrue(self.run_once()[0])
+        self.assertEqual(self.stored(), dict(zip(names, (b"3\n", b"1\n", b"2\n"))))
+        self.assertEqual(order, sorted(order))
+        self.assertEqual((os.listdir(f"{self.home}/telemetry/ready"), self.at_sensor()), ([], True))
+
+    def test_the_other_run_leaves_the_telemetry(self):
+        name = self.add(1)
+        self.sensor = self.sensor_with({"directory": self.storage, "reserve_percent": 0, "ssh": [sys.executable, "-c", SENSOR, self.home]})
+        self.assertTrue(self.run_once()[0])
+        self.assertEqual(list(self.stored()), [STORED])
+        self.fault(json.dumps({"name": "telemetry/" + os.path.basename(name), "bytes": 3}))
+        self.assertIn("unexpected name", self.run_once()[1]["problems"][0])
+
+    def test_a_sensor_that_offers_other_files_or_too_much(self):
+        self.fault(json.dumps({"name": f"packets/{NAME}", "bytes": len(self.data)}))
+        self.assertIn("unexpected name", self.run_once()[1]["problems"][0])
+        self.fault("")
+        self.add(1, bytes(1001))
+        self.assertIn("unexpected size", self.run_once()[1]["problems"][0])
+        os.remove(f"{self.home}/telemetry/ready/telemetry-20261226T100001Z-00000001.jsonl")
+        for number in (2, 3, 4):
+            self.add(number, bytes(1000))
+        good, state = self.run_once()
+        self.assertEqual((good, state["files"], len(self.stored())), (False, 2, 2))
+        self.assertIn("in one day", state["problems"][0])
+        self.assertEqual(self.run_once()[1]["files"], 0, "the count continues after a new start")
+        with open(self.sensor.state_path, encoding="utf-8") as f:
+            state = json.load(f)
+        with open(self.sensor.state_path, "w", encoding="utf-8") as f:
+            json.dump({**state, "day": ["2026-12-01", 2000]}, f)
+        self.assertEqual(self.run_once()[1]["files"], 1, "a new day begins with zero")
+
+    def test_a_failed_transfer_does_not_count(self):
+        self.add(1, bytes(1000))
+        self.fault("damage")
+        for _ in range(4):
+            self.assertFalse(self.run_once()[0])
+        self.fault("")
+        self.assertTrue(self.run_once()[0])
+
+    def test_the_controller_itself(self):
+        folder = f"{self.home}/telemetry/ready"
+        self.sensor = collect.Controller("controller", folder, "controller", self.config)
+        names = [os.path.basename(self.add(n, b"%d\n" % n)) for n in (1, 2)]
+        with open(f"{self.storage}/state/controller.json", "w", encoding="utf-8") as f:
+            json.dump({"last_success": None, "known": {}}, f)  # a state without the count of the day
+        state = self.sensor.collect()
+        self.assertEqual((state["problems"], state["files"]), ([], 2))
+        self.assertEqual(self.stored(), {f"raw/telemetry/site=controller/sensor=controller/date=2026-12-26/{n}": b"%d\n" % i for i, n in enumerate(names, 1)})
+        self.assertEqual(os.listdir(folder), [])
+
+    def test_rounds_print_a_change_of_the_problems_only(self):
+        told, results = [], iter([[], [], ["a"], ["a"], [], []])
+
+        def collect_once():
+            problems = next(results, None)
+            if problems is None:
+                raise KeyboardInterrupt
+            return {"problems": problems, "known": {}}
+        self.sensor.collect, self.sensor.tell = collect_once, lambda state: told.append(state["problems"])
+        with self.assertRaises(KeyboardInterrupt):
+            self.sensor.repeat(0)
+        self.assertEqual(told, [["a"], []])
 
 
 if __name__ == "__main__":

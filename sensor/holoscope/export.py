@@ -1,7 +1,8 @@
-"""Hands finished recordings, logs and captured files to the controller, which fetches them over the control network.
+"""Hands finished recordings, logs, captured files and the telemetry to the controller, which fetches them over the control network.
 
 SSH runs this for the key of the controller, whatever command the controller sends (see roles/recording). It can:
-  list              one JSON line for each finished file: name and bytes
+  list              one JSON line for each finished file except the telemetry: name and bytes
+  list telemetry    the same for the files of the telemetry, the oldest first
   get NAME OFFSET   the content from this byte on
   hash NAME         the SHA-256 of the content
   done NAME SHA256  confirm that the controller has stored this content. The file is then deleted
@@ -26,7 +27,8 @@ def files(sensor, events, now):
     capture, logs = sensor.capture["directory"], sensor.logs["directory"]
     today = time.strftime("%Y%m%d.jsonl", time.gmtime(now))
     result = {}
-    for kind, folder, finished in (("packets", os.path.join(capture, "ready"), lambda n: True),
+    for kind, folder, finished in (("telemetry", os.path.join(os.path.dirname(capture), "telemetry", "ready"), lambda n: True),
+                                   ("packets", os.path.join(capture, "ready"), lambda n: True),
                                    ("logs", os.path.join(logs, "ready"), lambda n: True),
                                    ("files", os.path.join(logs, "files"), lambda n: True),
                                    ("events-logs", os.path.join(logs, "events"), lambda n: n < today),
@@ -56,9 +58,10 @@ def serve(request, sensor, events, output, now=None):
     """Answer one request. A valid name is one of the listed recordings."""
     words = shlex.split(request)
     present = files(sensor, events, time.time() if now is None else now)
-    if words == ["list"]:
+    if words in (["list"], ["list", "telemetry"]):
         for name, (_, size) in present.items():
-            output.write(json.dumps({"name": name, "bytes": size}).encode() + b"\n")
+            if name.startswith("telemetry/") == (len(words) == 2):
+                output.write(json.dumps({"name": name, "bytes": size}).encode() + b"\n")
         return
     if not words or {"get": 3, "hash": 2, "done": 3}.get(words[0]) != len(words):
         raise ExportError("unknown request")

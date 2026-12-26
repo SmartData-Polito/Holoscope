@@ -1,0 +1,46 @@
+telemetry_directory: /var/lib/holoscope/telemetry
+telemetry_storage: "{{ collect_directory }}/telemetry"  # on the controller, apart from the recordings
+telemetry_version: "{{ (lookup('ansible.builtin.file', playbook_dir + '/chart/Chart.yaml') | from_yaml).version }}"
+
+# Who fetches the files: the collector on the controller, and the export on a sensor. The group deletes what is stored.
+telemetry_reader: "{{ 'holoscope-collect' if inventory_hostname in groups['controller'] else 'holoscope-capture' }}"
+
+telemetry_services: >-
+  {{ ['holoscope-telemetry'] + (['holoscope-collect-telemetry'] if inventory_hostname in groups['controller'] else [])
+     + (['holoscope-upload-telemetry'] if inventory_hostname in groups['controller'] and upload_endpoint | default('') != '' else []) }}
+
+telemetry_common:
+  machine: "{{ inventory_hostname }}"
+  version: "{{ telemetry_version }}"
+  directory: "{{ telemetry_directory }}"
+  seconds: "{{ telemetry_seconds }}"
+
+telemetry_units: [k3s.service, holoscope-rules.service, holoscope-telemetry.service, wg-quick@control0.service, ssh.service,
+                  systemd-journald.service, systemd-timesyncd.service, apt-daily.timer, apt-daily-upgrade.timer]
+
+telemetry_sensor:
+  disks: [/, /var/lib/holoscope]
+  units: "{{ telemetry_units + ['holoscope-capture.service', 'holoscope-addresses.service'] }}"
+  logs: {agent: /var/lib/holoscope/agent/events, logs: /var/lib/holoscope/logs/events, capture: /var/lib/holoscope/capture/events}
+  folders:
+    recording: /var/lib/holoscope/capture/active
+    packets: /var/lib/holoscope/capture/ready
+    logs: /var/lib/holoscope/logs/ready
+    files: /var/lib/holoscope/logs/files
+  tunnel: {interface: control0}
+
+telemetry_controller:
+  disks: [/, "{{ collect_directory }}"]
+  units: "{{ telemetry_units + ['holoscope-collect.timer', 'holoscope-collect.service', 'holoscope-upload.timer', 'holoscope-upload.service',
+                                'holoscope-collect-telemetry.service', 'holoscope-upload-telemetry.service'] }}"
+  logs: {audit: /var/lib/rancher/k3s/server/logs/audit.log}
+  tunnel:
+    interface: control0
+    names: "{{ dict(collect_sensors.values() | map(attribute='address') | zip(collect_sensors)) }}"
+  collection: {recordings: "{{ collect_directory }}/state", telemetry: "{{ telemetry_storage }}/state"}
+  upload: {recordings: /var/lib/holoscope-upload/upload.json, telemetry: /var/lib/holoscope-upload-telemetry/upload.json}
+  cluster:
+    host: "{{ control_controller }}"
+    port: 6443
+    ca: /var/lib/rancher/k3s/server/tls/server-ca.crt
+    token: /etc/holoscope/telemetry.token

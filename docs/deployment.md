@@ -11,11 +11,11 @@ chart. `chart/images.yaml` in it has the images of this version with their diges
 `versions.yml` and with their checksums.
 
 ```sh
-curl -fLO https://github.com/SmartData-Polito/Holoscope/releases/download/v2.0.1/holoscope-2.0.1.tar.gz
-curl -fLO https://github.com/SmartData-Polito/Holoscope/releases/download/v2.0.1/holoscope-2.0.1.tar.gz.sha256
-sha256sum --check holoscope-2.0.1.tar.gz.sha256
-tar -xzf holoscope-2.0.1.tar.gz
-cd holoscope-2.0.1
+curl -fLO https://github.com/SmartData-Polito/Holoscope/releases/download/v2.1.0/holoscope-2.1.0.tar.gz
+curl -fLO https://github.com/SmartData-Polito/Holoscope/releases/download/v2.1.0/holoscope-2.1.0.tar.gz.sha256
+sha256sum --check holoscope-2.1.0.tar.gz.sha256
+tar -xzf holoscope-2.1.0.tar.gz
+cd holoscope-2.1.0
 ```
 
 ## Inventory
@@ -86,6 +86,8 @@ interface of a sensor is outside these rules.
 | `collect_sensor_percent` | Share of the disk that the files of one sensor may use. Default 25 |
 | `collect_sensor_files` | Number of files of one sensor that the storage of the controller may hold. Default 250000 |
 
+`telemetry_seconds` is the duration of a file of the [telemetry](telemetry.md), for all machines. Default 180.
+
 [Storage](storage.md#upload) has the variables of the upload.
 
 ## Installation
@@ -143,6 +145,7 @@ To return to the former release, run its playbook. K3s supports this while the f
 | Restarts after failed checks | `kubectl get pods -A` (column `RESTARTS`), and the events of [Checks](design.md#checks) |
 | Silence a honeypot or a sensor | See [Reactions](containment.md#reactions) |
 | Result of the collection and of the upload | `systemctl status holoscope-collect holoscope-upload` |
+| State of all machines | `systemctl status holoscope-telemetry holoscope-collect-telemetry holoscope-upload-telemetry`, and the [telemetry](telemetry.md) in the storage |
 | Refused requests of a sensor, changes in the cluster | See [Record of the requests](containment.md#record-of-the-requests) |
 | SSH to a sensor | Address `control_address` of the sensor |
 | A sensor is missing in `kubectl get nodes` | Run the playbook for the controller and this sensor, as for a [new sensor](#new-sensor) |

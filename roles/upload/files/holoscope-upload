@@ -19,6 +19,9 @@ at most 5 GiB, the size of one request.
 
 The program deletes a local file "keep_days" days after its delivery. The list of delivered files is delivered.db in the
 state directory, the result of the last run is upload.json.
+
+With "every" the program does not end: it runs again this number of seconds after the end of a run. With "record_days" the
+list forgets a delivered file after this time.
 """
 import base64
 import contextlib
@@ -164,12 +167,24 @@ def run(config, now=time.time):
                 removed += 1
                 with contextlib.suppress(OSError):  # the directory has other files
                     os.rmdir(os.path.dirname(path))
+        if config.get("record_days"):
+            db.execute("delete from delivered where time < ?", (now() - max(config["record_days"], config.get("keep_days", 7) + 1) * DAY,))
     result = {"time": time.strftime("%Y-%m-%dT%H:%M:%SZ", time.gmtime(now())), "files": count, "bytes": total, "removed": removed, "problems": problems[:20]}
     with open(os.path.join(state, "upload.json.new"), "w", encoding="utf-8") as f:
         json.dump(result, f, indent=1)
     os.replace(os.path.join(state, "upload.json.new"), os.path.join(state, "upload.json"))
-    print(json.dumps(result), flush=True)
-    return not problems
+    return result
+
+
+def repeat(config):
+    """Run without an end, and print a result when its problems differ from those of the run before."""
+    problems = []
+    while True:
+        result = run(config)
+        if result["problems"] != problems:
+            problems = result["problems"]
+            print(json.dumps(result), flush=True)
+        time.sleep(config["every"])
 
 
 def main():
@@ -177,7 +192,12 @@ def main():
         print(__doc__.strip())
         return
     with open(sys.argv[1] if len(sys.argv) > 1 else "/etc/holoscope/upload.json", encoding="utf-8") as f:
-        sys.exit(not run(json.load(f)))
+        config = json.load(f)
+    if config.get("every"):
+        repeat(config)
+    result = run(config)
+    print(json.dumps(result), flush=True)
+    sys.exit(bool(result["problems"]))
 
 
 if __name__ == "__main__":

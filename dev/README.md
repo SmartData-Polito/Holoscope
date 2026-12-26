@@ -65,7 +65,7 @@ ports and state (`.lab1/`).
 |---|---|
 | `lab/inventory.yml` | Inventory of the lab |
 | `lab/experiments/` | Experiments of the tests |
-| `lab/tests/` | Parts of `test.py`: `experiments`, `traffic`, `collection`, `attack`, `failures`, `removal`, and those of `upgrade.sh` |
+| `lab/tests/` | Parts of `test.py`: `experiments`, `traffic`, `collection`, `telemetry`, `attack`, `failures`, `removal`, and those of `upgrade.sh` |
 | `lab/programs/` | Programs of the attackers and servers, which run in the machines and in the honeypots |
 
 ### Network isolation

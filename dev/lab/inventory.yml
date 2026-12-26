@@ -6,6 +6,7 @@ all:
     ansible_ssh_private_key_file: "{{ lookup('ansible.builtin.env', 'LAB_STATE') }}/id_ed25519"
     ansible_ssh_common_args: -o UserKnownHostsFile=/dev/null -o StrictHostKeyChecking=no -o LogLevel=ERROR
     keys: "{{ lookup('ansible.builtin.env', 'LAB_STATE') }}/keys"
+    telemetry_seconds: 30
     lab_offset: "{{ 10 * (lookup('ansible.builtin.env', 'HOLOSCOPE_LAB') | default('0', true) | int) }}"
   children:
     controller:
@@ -18,7 +19,7 @@ all:
           controller_forbidden: [10.0.0.0/8, 192.168.0.0/16, 198.18.1.0/24]
           controller_permitted: [{address: 198.18.1.1, port: 53, protocol: udp}, {address: 198.18.1.1, port: 7480}]
           upload_endpoint: https://198.18.1.1:7480
-          upload_buckets: {raw/: recordings, raw/files/: programs}
+          upload_buckets: {raw/: recordings, raw/files/: programs, raw/telemetry/: telemetry}
           platform_contents: {persona: "{{ lookup('ansible.builtin.env', 'LAB_STATE') }}/persona"}
     sensors:
       vars:

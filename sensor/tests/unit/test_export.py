@@ -12,7 +12,7 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", ".."))
 from holoscope import export  # noqa: E402
 
 FOLDERS = {"packets": "capture/ready", "logs": "logs/ready", "files": "logs/files", "events-logs": "logs/events",
-           "events-capture": "capture/events", "events-agent": "agent/events"}
+           "events-capture": "capture/events", "events-agent": "agent/events", "telemetry": "telemetry/ready"}
 
 
 class Requests(unittest.TestCase):
@@ -63,6 +63,18 @@ class Requests(unittest.TestCase):
             with self.assertRaises(export.ExportError):
                 self.ask(f"get {kind}/{today} 0")
             self.assertTrue(self.exists(f"{kind}/{today}"))
+
+    def test_the_telemetry_has_its_own_list(self):
+        names = [f"telemetry/telemetry-20261226T1000{n:02d}Z-{n:08d}.jsonl" for n in (11, 2, 1)]
+        for name in names:
+            self.write(name, b"{}\n")
+        self.write("logs/web-events-20261220T100000Z.jsonl", b"{}\n")
+        self.assertEqual([json.loads(line)["name"] for line in self.ask("list telemetry").splitlines()], sorted(names))
+        self.assertEqual([json.loads(line)["name"] for line in self.ask("list").splitlines()], ["logs/web-events-20261220T100000Z.jsonl"])
+        self.assertEqual(self.ask(f"done {names[0]} {hashlib.sha256(b'{}' + bytes([10])).hexdigest()}"), b"confirmed\n")
+        self.assertFalse(self.exists(names[0]))
+        with self.assertRaises(export.ExportError):
+            self.ask("list packets")
 
     def test_links_and_pipes_are_not_files(self):
         secret = os.path.join(self.home, "secret")

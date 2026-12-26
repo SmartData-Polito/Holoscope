@@ -1,0 +1,7 @@
+# {name: {address in the control network, site, port of SSH on the sensor}} of all sensors of the inventory
+collect_sensors: >-
+  {%- set result = {} -%}
+  {%- for s in groups['sensors'] | default([]) -%}
+  {%- set _ = result.update({s: {'address': hostvars[s].control_address.split('/')[0], 'site': hostvars[s].holoscope_site,
+                                 'port': hostvars[s].control_ssh_port | default(22) | int}}) -%}
+  {%- endfor -%}{{ result }}

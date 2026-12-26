@@ -58,6 +58,7 @@
     - platform
     - collect
     - {role: upload, when: upload_endpoint | default('') != ''}
+    - telemetry
 
 - name: Install the sensors
   hosts: sensors
@@ -65,4 +66,4 @@
   serial: 1
   vars_files: [versions.yml]
   vars: {k3s_mode: agent}
-  roles: [settings, rules, tunnel, recording, gvisor, k3s]
+  roles: [settings, rules, tunnel, recording, telemetry, gvisor, k3s]

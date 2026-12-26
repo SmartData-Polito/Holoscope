@@ -219,6 +219,9 @@ information about it. The program treats all files as data of an attacker:
 
 ## Residual risks
 
+- The service `holoscope-telemetry` reads all files of its machine and can change the network settings, because the kernel shows
+  the rules and the tunnel only with this right. It reads lines of the journal, which contain text of attackers, with the
+  Python standard library. It has no open port, and systemd confines its writes to its own directory.
 - Whoever controls the controller controls every sensor and every brake.
 - The API of the cluster is open to all sensors. An error in K3s could give a sensor more rights than those above.
 - An attacker who controls a honeypot can write false lines to its log, or stop it. The packet capture and

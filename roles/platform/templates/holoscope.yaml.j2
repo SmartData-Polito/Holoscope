@@ -162,6 +162,38 @@ spec:
         - {name: output, hostPath: {path: /var/log/pods, type: DirectoryOrCreate}}
         - {name: volumes, hostPath: {path: /var/lib/kubelet/pods, type: Directory}}
         - {name: alive, emptyDir: {medium: Memory, sizeLimit: 1Mi}}  # time of the last round, for the check
+---
+# The telemetry of the controller lists the sensors, the pods and the experiments.
+apiVersion: v1
+kind: ServiceAccount
+metadata:
+  name: telemetry
+  namespace: holoscope
+automountServiceAccountToken: false
+---
+# The cluster writes the token of the account into this object.
+apiVersion: v1
+kind: Secret
+metadata:
+  name: telemetry
+  namespace: holoscope
+  annotations: {kubernetes.io/service-account.name: telemetry}
+type: kubernetes.io/service-account-token
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRole
+metadata:
+  name: holoscope-telemetry
+rules:
+  - {apiGroups: [""], resources: [nodes, pods], verbs: [list]}
+  - {apiGroups: [holoscope.io], resources: [experiments], verbs: [list]}
+---
+apiVersion: rbac.authorization.k8s.io/v1
+kind: ClusterRoleBinding
+metadata:
+  name: holoscope-telemetry
+roleRef: {apiGroup: rbac.authorization.k8s.io, kind: ClusterRole, name: holoscope-telemetry}
+subjects: [{kind: ServiceAccount, name: telemetry, namespace: holoscope}]
 {% for sensor in groups['sensors'] | default([]) | sort %}
 ---
 # {{ sensor }}: its honeypots, and an agent that has access to this namespace only

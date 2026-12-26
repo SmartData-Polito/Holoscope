@@ -1,0 +1,41 @@
+# The programs are those of the recordings. A service of its own fetches and sends the telemetry, so that a large recording
+# does not delay it.
+- name: Create the storage
+  ansible.builtin.file: {path: "{{ item }}", state: directory, owner: holoscope-collect, group: holoscope-collect, mode: "0770"}
+  loop: ["{{ telemetry_storage }}", "{{ telemetry_storage }}/raw"]
+
+- name: Read the token for the state of the cluster
+  ansible.builtin.command: k3s kubectl get secret telemetry -n holoscope -o jsonpath={.data.token}
+  register: telemetry_token
+  until: telemetry_token.stdout != ''
+  retries: 12
+  delay: 5
+  changed_when: false
+  no_log: true
+
+- name: Install the token
+  ansible.builtin.copy: {content: "{{ telemetry_token.stdout | b64decode }}", dest: /etc/holoscope/telemetry.token, owner: holoscope-telemetry, group: root, mode: "0400"}
+  no_log: true
+  when: telemetry_token.stdout is defined  # a run with --check reads none
+
+- name: Install the configuration of the collection
+  ansible.builtin.copy:
+    content: "{{ {'directory': telemetry_storage, 'key': '/etc/holoscope/collect.key', 'telemetry': true, 'every': pause, 'largest': 32 * 1048576, 'day_bytes': 512 * 1048576, 'sensor_percent': 5, 'sensor_files': 20000, 'reserve_percent': 5, 'round_seconds': 600, 'sensors': collect_sensors | combine({'controller': {'folder': telemetry_directory ~ '/ready', 'site': 'controller'}})} | to_nice_json }}\n"
+    dest: /etc/holoscope/collect-telemetry.json
+    mode: "0644"
+  vars: {pause: "{{ telemetry_seconds // 3 }}"}
+
+- name: Install the service of the collection
+  ansible.builtin.template: {src: holoscope-collect-telemetry.service.j2, dest: /etc/systemd/system/holoscope-collect-telemetry.service, mode: "0644"}
+
+- name: Install the upload
+  when: upload_endpoint | default('') != ''
+  block:
+    - name: Install the configuration of the upload
+      ansible.builtin.copy:
+        content: "{{ {'directory': telemetry_storage, 'endpoint': upload_endpoint, 'region': upload_region, 'buckets': upload_buckets, 'credentials': 's3', 'state': '/var/lib/holoscope-upload-telemetry', 'keep_days': 1, 'record_days': 30, 'every': telemetry_seconds // 3} | to_nice_json }}\n"
+        dest: /etc/holoscope/upload-telemetry.json
+        mode: "0644"
+
+    - name: Install the service of the upload
+      ansible.builtin.template: {src: holoscope-upload-telemetry.service.j2, dest: /etc/systemd/system/holoscope-upload-telemetry.service, mode: "0644"}

@@ -1,0 +1,1 @@
+telemetry_seconds: 180   # duration of a file. The controller fetches and sends the files three times in this period

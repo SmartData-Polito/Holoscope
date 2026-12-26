@@ -1,7 +1,11 @@
 - name: Check the names of the sites
   ansible.builtin.assert:
-    that: hostvars[item].holoscope_site | default('') is match('[a-z0-9-]+$')
-    fail_msg: "{{ item }} needs holoscope_site, the name of its place in the storage: lower case letters, digits and hyphens"
+    that:
+      - hostvars[item].holoscope_site | default('') is match('[a-z0-9-]+$')
+      - "'controller' not in [item, hostvars[item].holoscope_site]"
+    fail_msg: >-
+      {{ item }} needs holoscope_site, the name of its place in the storage: lower case letters, digits and hyphens.
+      "controller" is the name of the controller in the storage, for a site and for a sensor
     quiet: true
   loop: "{{ groups['sensors'] | default([]) }}"
 
@@ -28,14 +32,6 @@
     content: "{{ {'directory': collect_directory, 'key': '/etc/holoscope/collect.key', 'sensor_percent': collect_sensor_percent, 'sensor_files': collect_sensor_files, 'sensors': collect_sensors} | to_nice_json }}\n"
     dest: /etc/holoscope/collect.json
     mode: "0644"
-  vars:
-    # {name: {address in the control network, site, port of SSH on the sensor}} of all sensors of the inventory
-    collect_sensors: >-
-      {%- set result = {} -%}
-      {%- for s in groups['sensors'] | default([]) -%}
-      {%- set _ = result.update({s: {'address': hostvars[s].control_address.split('/')[0], 'site': hostvars[s].holoscope_site,
-                                     'port': hostvars[s].control_ssh_port | default(22) | int}}) -%}
-      {%- endfor -%}{{ result }}
 
 - name: Install the program
   ansible.builtin.copy: {src: holoscope-collect, dest: /usr/local/sbin/holoscope-collect, mode: "0755"}

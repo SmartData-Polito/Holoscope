@@ -1,6 +1,7 @@
 """Upload to a storage that behaves like an S3 gateway with conditional requests and checksums."""
 import base64
 import calendar
+import contextlib
 import hashlib
 import hmac
 import http.server
@@ -9,6 +10,7 @@ import importlib.util
 import io
 import os
 import re
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -108,7 +110,7 @@ class Upload(unittest.TestCase):
     def run_upload(self):
         sys.stdout, out = open(os.devnull, "w"), sys.stdout
         try:
-            return upload.run(self.config, lambda: self.now)
+            return not upload.run(self.config, lambda: self.now)["problems"]
         finally:
             sys.stdout.close()
             sys.stdout = out
@@ -127,6 +129,31 @@ class Upload(unittest.TestCase):
         self.write("raw/files/site=campus/x", b"program")
         self.assertTrue(self.run_upload())
         self.assertEqual({r["name"].split("/")[1]: r["bucket"] for r in self.server.requests}, {"packets": "recordings", "files": "programs"})
+
+    def test_old_entries_leave_the_list(self):
+        self.config.update(keep_days=1, record_days=10)
+        self.assertTrue(self.run_upload())
+        for days, count in ((2, 1), (9, 0)):  # the file is deleted after 1 day, and its entry after 10
+            self.now += days * 86400
+            self.assertTrue(self.run_upload())
+            with sqlite3.connect(os.path.join(self.config["state"], "delivered.db")) as db:
+                self.assertEqual((db.execute("select count(*) from delivered").fetchone()[0], os.path.exists(self.path)), (count, False))
+            db.close()
+        self.assertEqual(len(self.server.requests), 1)
+
+    def test_rounds_print_a_change_of_the_problems_only(self):
+        results, printed = iter([[], ["a"], ["a"], []]), io.StringIO()
+
+        def run(_):
+            problems = next(results, None)
+            if problems is None:
+                raise KeyboardInterrupt
+            return {"problems": problems}
+        self.addCleanup(setattr, upload, "run", upload.run)
+        upload.run = run
+        with contextlib.redirect_stdout(printed), self.assertRaises(KeyboardInterrupt):
+            upload.repeat({"every": 0})
+        self.assertEqual(printed.getvalue(), '{"problems": ["a"]}\n{"problems": []}\n')
 
     def test_file_without_a_bucket(self):
         del self.config["buckets"]["raw/"]

@@ -27,6 +27,12 @@ rules:
     resources: [{group: holoscope.io, resources: [experiments/status]}]
 {% endfor %}
 
+  # Routine of the telemetry of the controller
+  - level: None
+    users: ["system:serviceaccount:holoscope:telemetry"]
+    verbs: [list]
+    resources: [{group: "", resources: [nodes, pods]}, {group: holoscope.io, resources: [experiments]}]
+
   # Objects that every sensor may read, and the events of Kubernetes
   - level: None
     userGroups: ["system:nodes"]
