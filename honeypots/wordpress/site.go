@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"compress/gzip"
+	"crypto/rand"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -13,26 +14,45 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 )
+
+const httpTime = "Mon, 02 Jan 2006 15:04:05 GMT"
 
 // Answer is a recorded HTTP answer. Headers keep the order in which the genuine server sent them.
 type Answer struct {
 	Status  string            `json:"status"`
 	Headers [][2]string       `json:"headers"`
 	Body    string            `json:"body"`
+	lines   []string          // the body when Body is empty, in pieces that the answers share
+	nonces  []string          // nonces in the body, of the session that recorded the answer
+	pairs   []string          // replacements that rename adds to its own
 	names   *strings.Replacer // replacements that encode applies to the body while it writes
 }
 
 // Site is a persona: the settings of the WordPress site and its recorded answers.
 type Site struct {
-	Host    string            `json:"host"`    // name used while recording, replaced by the name each client asks for
-	Users   []string          `json:"users"`   // accounts that exist. Every login fails.
-	Plugins map[string]string `json:"plugins"` // installed plugins and versions
-	Ajax    map[string]string `json:"ajax"`    // AJAX actions of the plugins and their answers
-	answers map[string]Answer
+	Host      string              `json:"host"`      // name used while recording, replaced by the name each client asks for
+	Users     []string            `json:"users"`     // accounts that exist. The first one is the administrator.
+	Unknown   string              `json:"unknown"`   // name of no account, used while recording
+	Passwords map[string][]string `json:"passwords"` // accepted passwords of the accounts. Every other login fails.
+	Plugins   map[string]string   `json:"plugins"`   // installed plugins and versions
+	Ajax      map[string]string   `json:"ajax"`      // AJAX actions of the plugins and their answers
+	answers   map[string]Answer
+	pages     map[string][]page // recorded pages of the administration for each path
+	key       []byte            // of the signatures in cookies
+	number    atomic.Int64      // last identifier of a post, a file or a user
+	installed paths             // files of the uploaded plugins, themes and media
+}
+
+// page is a recorded page of the administration.
+type page struct {
+	name  string // of the answer
+	query url.Values
 }
 
 // required lists the answers that every persona must contain.
@@ -42,40 +62,137 @@ var required = []string{"front", "front-index", "login-form", "login-unknown-use
 	"admin", "admin-noslash", "ajax-get", "ajax-unknown", "admin-post", "config", "uploads-dir", "absent-page",
 	"author-id", "author-page", "method-connect", "garbage"}
 
-// open returns the content of a file, which may be compressed as NAME.gz.
-func open(dir, name string) (io.ReadCloser, error) {
-	f, err := os.Open(filepath.Join(dir, name))
-	if !errors.Is(err, fs.ErrNotExist) {
-		return f, err
+// requiredInside lists the answers that a persona with passwords must contain as well.
+var requiredInside = []string{"login-accepted", "login-again", "logout", "xmlrpc-blogs", "xmlrpc-empty", "xmlrpc-post",
+	"xmlrpc-multicall-accepted", "xmlrpc-upload", "xmlrpc-upload-refused", "admin-absent", "admin-expired", "ajax-news",
+	"ajax-attachments", "ajax-heartbeat", "ajax-install-absent", "ajax-edited", "theme-edited", "editor-theme-absent",
+	"editor-file-absent", "plugin-installed", "plugin-invalid", "plugin-broken", "plugin-not-zip", "plugin-empty",
+	"plugin-too-large", "theme-installed", "theme-invalid", "theme-broken", "plugin-activated", "media-image", "media-other",
+	"media-refused", "media-image-short", "media-refused-short", "media-too-large", "media-form", "user-created",
+	"page:/wp-admin/", "page:/wp-admin/plugins.php"}
+
+// decode reads a JSON file, which may be compressed as NAME.gz.
+func decode(dir, name string, target any) error {
+	for _, end := range []string{"", ".gz"} {
+		f, err := os.Open(filepath.Join(dir, name+end))
+		if errors.Is(err, fs.ErrNotExist) {
+			continue
+		}
+		if err != nil {
+			return err
+		}
+		defer f.Close()
+		var text io.Reader = f
+		if end != "" {
+			if text, err = gzip.NewReader(f); err != nil {
+				return fmt.Errorf("%s%s: %w", name, end, err)
+			}
+		}
+		if err := json.NewDecoder(text).Decode(target); err != nil {
+			return fmt.Errorf("%s%s: %w", name, end, err)
+		}
+		return nil
 	}
-	if f, err = os.Open(filepath.Join(dir, name+".gz")); err != nil {
+	return fmt.Errorf("%s: %w", filepath.Join(dir, name), fs.ErrNotExist)
+}
+
+// loadAnswers reads the recorded answers in one of the two forms that testdata/persona.py describes.
+func loadAnswers(dir string) (map[string]Answer, error) {
+	var packed struct {
+		Pieces  []string `json:"pieces"`
+		Answers map[string]struct {
+			Status  string      `json:"status"`
+			Headers [][2]string `json:"headers"`
+			Body    []int       `json:"body"`
+		} `json:"answers"`
+	}
+	answers := map[string]Answer{}
+	if err := decode(dir, "answers.json", &packed); err != nil {
 		return nil, err
 	}
-	return gzip.NewReader(f)
+	if packed.Pieces == nil {
+		return answers, decode(dir, "answers.json", &answers)
+	}
+	for name, p := range packed.Answers {
+		a := Answer{Status: p.Status, Headers: p.Headers, lines: make([]string, len(p.Body))}
+		for i, n := range p.Body {
+			if n < 0 || n >= len(packed.Pieces) {
+				return nil, fmt.Errorf("answers.json: %q has a piece %d of %d", name, n, len(packed.Pieces))
+			}
+			a.lines[i] = packed.Pieces[n]
+		}
+		answers[name] = a
+	}
+	return answers, nil
 }
 
 func loadSite(dir string) (*Site, error) {
 	s := &Site{}
-	for name, target := range map[string]any{"persona.json": s, "answers.json": &s.answers} {
-		f, err := open(dir, name)
-		if err != nil {
-			return nil, err
-		}
-		defer f.Close()
-		if err := json.NewDecoder(f).Decode(target); err != nil {
-			return nil, fmt.Errorf("%s: %w", name, err)
-		}
+	if err := decode(dir, "persona.json", s); err != nil {
+		return nil, err
 	}
 	if s.Host == "" || len(s.Users) == 0 {
 		return nil, fmt.Errorf("persona.json: host and at least one user are required")
 	}
-	for _, name := range required {
+	for user := range s.Passwords {
+		if !slices.Contains(s.Users, user) {
+			return nil, fmt.Errorf("persona.json: passwords of %q, who is not in users", user)
+		}
+	}
+	var err error
+	if s.answers, err = loadAnswers(dir); err != nil {
+		return nil, err
+	}
+	names := required
+	if len(s.Passwords) > 0 {
+		names = append(slices.Clone(required), requiredInside...)
+	}
+	for _, name := range names {
 		if s.answers[name].code() == 0 {
 			return nil, fmt.Errorf("answers.json: no valid answer %q", name)
 		}
 	}
+	s.prepare()
 	return s, nil
 }
+
+// prepare completes a site after its answers are loaded.
+func (s *Site) prepare() {
+	if s.Unknown == "" {
+		s.Unknown = "admin"
+	}
+	s.key = make([]byte, 32)
+	rand.Read(s.key)
+	s.number.Store(20)
+	s.pages = map[string][]page{}
+	for name, a := range s.answers {
+		target, isPage := strings.CutPrefix(name, "page:")
+		if !isPage && !slices.Contains(requiredInside, name) {
+			continue
+		}
+		for _, line := range a.body() {
+			a.nonces = append(a.nonces, nonces(line)...)
+		}
+		slices.Sort(a.nonces)
+		a.nonces = slices.Compact(a.nonces)
+		s.answers[name] = a
+		if isPage {
+			path, query, _ := strings.Cut(target, "?")
+			values, _ := url.ParseQuery(query)
+			s.pages[path] = append(s.pages[path], page{name, values})
+		}
+	}
+}
+
+// body returns the body in pieces.
+func (a Answer) body() []string {
+	if a.lines != nil {
+		return a.lines
+	}
+	return []string{a.Body}
+}
+
+func (a Answer) text() string { return strings.Join(a.body(), "") }
 
 func (a Answer) code() int {
 	f := strings.Fields(a.Status)
@@ -89,16 +206,21 @@ func (a Answer) code() int {
 // encode writes the answer in the header order of the recorded one.
 func (a Answer) encode(w *bufio.Writer, r *Request, at time.Time, keep bool) {
 	old := r.Version != "HTTP/1.1" && !r.Malformed
-	size := len(a.Body)
-	if a.names != nil {
-		size, _ = a.names.WriteString(io.Discard, a.Body)
+	size := 0
+	for _, piece := range a.body() {
+		if a.names != nil {
+			n, _ := a.names.WriteString(io.Discard, piece)
+			size += n
+		} else {
+			size += len(piece)
+		}
 	}
 	w.WriteString(a.Status + "\r\n")
 	closing := false
 	for _, h := range a.Headers {
 		switch strings.ToLower(h[0]) {
 		case "date":
-			h[1] = at.UTC().Format("Mon, 02 Jan 2006 15:04:05 GMT")
+			h[1] = at.UTC().Format(httpTime)
 		case "content-length":
 			h[1] = strconv.Itoa(size)
 		case "transfer-encoding":
@@ -121,10 +243,12 @@ func (a Answer) encode(w *bufio.Writer, r *Request, at time.Time, keep bool) {
 		return
 	}
 	body := func() {
-		if a.names != nil {
-			a.names.WriteString(w, a.Body)
-		} else {
-			w.WriteString(a.Body)
+		for _, piece := range a.body() {
+			if a.names != nil {
+				a.names.WriteString(w, piece)
+			} else {
+				w.WriteString(piece)
+			}
 		}
 	}
 	if a.chunked() && !old {
@@ -151,28 +275,49 @@ func (a Answer) chunked() bool {
 // replace returns a copy of the answer with the replacements applied to headers and body.
 func (a Answer) replace(pairs ...string) Answer {
 	c := a.rename(pairs...)
-	c.Body, c.names = c.names.Replace(a.Body), nil
+	c.Body, c.lines, c.pairs, c.names = c.names.Replace(a.text()), nil, nil, nil
 	return c
 }
 
 // rename returns a copy of the answer with the replacements applied to the headers. encode applies them to the body,
 // so that an answer in progress holds no copy of a recorded body.
 func (a Answer) rename(pairs ...string) Answer {
-	r := strings.NewReplacer(pairs...)
-	c := Answer{Status: a.Status, Headers: make([][2]string, len(a.Headers)), Body: a.Body, names: r}
-	for i, h := range a.Headers {
-		c.Headers[i] = [2]string{h[0], r.Replace(h[1])}
+	c := a.edit(pairs...)
+	c.names = strings.NewReplacer(c.pairs...)
+	for i, h := range c.Headers {
+		c.Headers[i][1] = c.names.Replace(h[1])
 	}
 	return c
+}
+
+// edit returns a copy of the answer to which rename applies the replacements before its own.
+func (a Answer) edit(pairs ...string) Answer {
+	a.Headers, a.pairs = slices.Clone(a.Headers), append(slices.Clone(a.pairs), pairs...)
+	return a
+}
+
+// header returns a copy of the answer with another value of a header that it has.
+func (a Answer) header(name, value string) Answer {
+	a = a.edit()
+	for i, h := range a.Headers {
+		if strings.EqualFold(h[0], name) {
+			a.Headers[i][1] = value
+		}
+	}
+	return a
+}
+
+// with returns a copy of the answer with another body.
+func (a Answer) with(body string) Answer {
+	a = a.edit()
+	a.Body, a.lines, a.pairs = body, nil, nil
+	return a
 }
 
 var (
 	requestLine = regexp.MustCompile(`^([!-~]+) ([!-~]+) (HTTP/1\.[01])$`)
 	validHost   = regexp.MustCompile(`^[A-Za-z0-9.-]{1,253}(:[0-9]{1,5})?$`)
 	slashes     = regexp.MustCompile(`/{2,}`)
-	xmlInner    = regexp.MustCompile(`<name>\s*methodName\s*</name>`)
-	xmlString   = regexp.MustCompile(`<value>\s*(?:<string>)?([^<]*)(?:</string>)?\s*</value>`)
-	xmlCall     = regexp.MustCompile(`(?s)  <value><struct>.*?</struct></value>\n`)
 	adminPage   = regexp.MustCompile(`^/wp-admin/(?:network/|user/)?(?:[a-z0-9-]+\.php)?$`)
 	pluginFile  = regexp.MustCompile(`^/wp-content/plugins/([^/]+)(/.*)?$`)
 )
@@ -218,17 +363,28 @@ func parseHead(head []byte) *Request {
 
 // answer selects the recorded answer for a request and completes the event.
 func (s *Site) answer(r *Request, e *Event) Answer {
+	r.user, r.token = s.session(r)
+	e.User = r.user
 	name, a := s.route(r, e)
 	e.Answer = name
-	host := s.Host
-	if validHost.MatchString(r.Host) && r.Method != "CONNECT" {
-		host = r.Host
+	origin := s.origin(r)
+	scheme, host, _ := strings.Cut(origin, "://")
+	var pairs []string
+	for _, n := range a.nonces {
+		pairs = append(pairs, n, s.nonceOf(r.token, n))
+	}
+	if r.user != "" && r.user != s.Users[0] {
+		for _, context := range [][2]string{{`display-name">`, "<"}, {`display-name'>`, "<"}, {`id="nickname" value="`, `"`},
+			{`description" value="`, `"`}, {`"authorName":"`, `"`}} {
+			pairs = append(pairs, context[0]+s.Users[0]+context[1], context[0]+r.user+context[1])
+		}
 	}
 	if r.Secure {
-		return a.rename("http://"+s.Host, "https://"+host, "http%3A%2F%2F"+s.Host,
-			"https%3A%2F%2F"+url.QueryEscape(host), `http:\/\/`+s.Host, `https:\/\/`+host, s.Host, host)
+		pairs = append(pairs, "http://"+s.Host, origin, `http:\/\/`+s.Host, `https:\/\/`+host)
 	}
-	return a.rename("http%3A%2F%2F"+s.Host, "http%3A%2F%2F"+url.QueryEscape(host), s.Host, host)
+	a = a.rename(append(pairs, "http%3A%2F%2F"+s.Host, scheme+"%3A%2F%2F"+url.QueryEscape(host), s.Host, host)...)
+	s.refresh(a, r, time.Now())
+	return a
 }
 
 func (s *Site) route(r *Request, e *Event) (string, Answer) {
@@ -256,19 +412,24 @@ func (s *Site) route(r *Request, e *Event) (string, Answer) {
 	case "/index.php":
 		return named("front-index")
 	case "/wp-login.php":
-		return s.login(r, e)
+		return s.loginPage(r, e, query)
 	case "/xmlrpc.php":
 		return s.xmlrpc(r, e)
 	case "/wp-admin":
 		return named("admin-noslash")
 	case "/wp-admin/admin-ajax.php":
 		e.Action = query.Get("action")
-		if form, err := url.ParseQuery(string(r.Body)); err == nil && form.Get("action") != "" {
-			e.Action = form.Get("action")
+		if action := r.form().Get("action"); action != "" {
+			e.Action = action
+		}
+		if r.user != "" {
+			if name, a, ok := s.ajax(r, e); ok {
+				return name, a
+			}
 		}
 		if body, ok := s.Ajax[e.Action]; ok {
-			a := s.answers["ajax-unknown"].replace()
-			a.Status, a.Body = "HTTP/1.1 200 OK", body
+			a := s.answers["ajax-unknown"].with(body)
+			a.Status = "HTTP/1.1 200 OK"
 			return "ajax-plugin", a
 		}
 		if r.Method == "POST" {
@@ -288,6 +449,9 @@ func (s *Site) route(r *Request, e *Event) (string, Answer) {
 	if r.Path == "/wp-json" || strings.HasPrefix(r.Path, "/wp-json/") {
 		return s.rest(strings.TrimPrefix(r.Path, "/wp-json"), r)
 	}
+	if adminPage.MatchString(r.Path) && r.user != "" {
+		return s.admin(r, e, query)
+	}
 	if adminPage.MatchString(r.Path) {
 		name, a := named("admin")
 		target := "http://" + s.Host + r.Path
@@ -299,8 +463,19 @@ func (s *Site) route(r *Request, e *Event) (string, Answer) {
 	if user, ok := strings.CutPrefix(strings.TrimSuffix(r.Path, "/"), "/author/"); ok && user == s.Users[0] {
 		return named("author-page")
 	}
-	if m := pluginFile.FindStringSubmatch(r.Path); m != nil {
+	m := pluginFile.FindStringSubmatch(r.Path)
+	if m != nil {
 		e.Plugin = m[1]
+	}
+	if s.installed.has(r.Path) {
+		return "uploaded-file", s.uploaded(r.Path)
+	}
+	for _, name := range []string{"file:" + r.Path, "file:" + r.Path + "?" + r.Query} {
+		if a, ok := s.answers[name]; ok {
+			return "file", a
+		}
+	}
+	if m != nil {
 		if _, ok := s.Plugins[m[1]]; !ok {
 			_, a := absent()
 			return "plugin-absent", a
@@ -327,9 +502,15 @@ var static = map[string]string{
 	"/feed/": "feed",
 }
 
-func (s *Site) login(r *Request, e *Event) (string, Answer) {
-	form, err := url.ParseQuery(string(r.Body))
-	if r.Method != "POST" || err != nil && len(form) == 0 {
+func (s *Site) loginPage(r *Request, e *Event, query url.Values) (string, Answer) {
+	form := r.form()
+	if r.Method != "POST" || len(form) == 0 {
+		switch {
+		case r.user != "" && query.Get("action") == "logout":
+			return "logout", s.answers["logout"]
+		case r.user != "" && query.Get("action") == "" && !query.Has("reauth"):
+			return "login-again", s.begin("login-again", r, r.user, false, query.Get("redirect_to"))
+		}
 		return "login-form", s.answers["login-form"]
 	}
 	e.Username, e.Password = form.Get("log"), form.Get("pwd")
@@ -337,53 +518,18 @@ func (s *Site) login(r *Request, e *Event) (string, Answer) {
 	if user == "" {
 		return "login-form", s.answers["login-form"]
 	}
-	for _, u := range s.Users {
-		if strings.EqualFold(u, user) {
-			return "login-known-user", s.answers["login-known-user"].replace(
-				"<strong>"+s.Users[0]+"</strong>", "<strong>"+user+"</strong>", `value="`+s.Users[0]+`"`, `value="`+user+`"`)
+	if account := s.login(e); account != "" {
+		target := form.Get("redirect_to")
+		if target == "" {
+			target = query.Get("redirect_to")
 		}
+		return "login-accepted", s.begin("login-accepted", r, account, form.Get("rememberme") != "", target)
 	}
-	return "login-unknown-user", s.answers["login-unknown-user"].replace("<strong>admin</strong>", "<strong>"+user+"</strong>")
-}
-
-func (s *Site) xmlrpc(r *Request, e *Event) (string, Answer) {
-	named := func(name string) (string, Answer) { return name, s.answers[name] }
-	if r.Method != "POST" {
-		return named("xmlrpc-get")
+	if s.known(e.Username) != "" {
+		return "login-known-user", s.answers["login-known-user"].replace(
+			"<strong>"+s.Users[0]+"</strong>", "<strong>"+user+"</strong>", `value="`+s.Users[0]+`"`, `value="`+user+`"`)
 	}
-	body := string(r.Body)
-	_, method, _ := strings.Cut(body, "<methodName>")
-	method, _, closed := strings.Cut(method, "</methodName>")
-	method = strings.TrimSpace(method)
-	if !closed || method == "" || len(method) > 100 || strings.Contains(method, "<") {
-		return named("xmlrpc-broken")
-	}
-	e.Action = method
-	switch {
-	case method == "system.listMethods":
-		return named("xmlrpc-list")
-	case method == "pingback.ping":
-		return named("xmlrpc-pingback")
-	case method == "system.multicall":
-		calls := len(xmlInner.FindAllStringIndex(body, maxCalls))
-		name, a := named("xmlrpc-multicall")
-		a = a.replace()
-		if at := xmlCall.FindAllStringIndex(a.Body, -1); at != nil {
-			one := a.Body[at[0][0]:at[0][1]]
-			a.Body = a.Body[:at[0][0]] + strings.Repeat(one, calls) + a.Body[at[len(at)-1][1]:]
-		}
-		return name, a
-	case strings.Contains(s.answers["xmlrpc-list"].Body, "<string>"+method+"</string>"):
-		if v := xmlString.FindAllStringSubmatch(body, 3); len(v) >= 2 {
-			e.Username, e.Password = html.UnescapeString(v[len(v)-2][1]), html.UnescapeString(v[len(v)-1][1])
-			if len(v) == 3 && !strings.HasPrefix(method, "wp.getUsersBlogs") { // blog identifier, user, password
-				e.Username, e.Password = html.UnescapeString(v[1][1]), html.UnescapeString(v[2][1])
-			}
-		}
-		return named("xmlrpc-login")
-	}
-	name, a := named("xmlrpc-unknown")
-	return name, a.replace("method no.such does", "method "+html.EscapeString(method)+" does")
+	return "login-unknown-user", s.answers["login-unknown-user"].replace("<strong>"+s.Unknown+"</strong>", "<strong>"+user+"</strong>")
 }
 
 func (s *Site) rest(path string, r *Request) (string, Answer) {

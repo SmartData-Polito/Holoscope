@@ -182,11 +182,11 @@ class Objects(unittest.TestCase):
         for o in found["DaemonSet"]:
             pod = o["spec"]["template"]["spec"]
             self.assertEqual({e["name"]: e["value"] for e in pod["containers"][0]["env"]}, {"NO": "1", "NULL": "2"})
-            self.assertEqual({m["mountPath"] for m in pod["containers"][0]["volumeMounts"]}, {"/etc/site", "/persona", "/tmp"})
+            self.assertEqual({m["mountPath"] for m in pod["containers"][0]["volumeMounts"]}, {"/etc/site", "/persona", "/tmp", "/uploads"})
             volumes = {v["name"].split("-")[0]: v for v in pod["volumes"]}
             self.assertEqual(volumes["content"]["secret"]["secretName"], "456")
             self.assertRegex(volumes["files"]["configMap"]["name"], "^789-[0-9a-f]{8}$")
-            self.assertEqual(volumes["writable"]["emptyDir"]["sizeLimit"], "1Mi")
+            self.assertEqual({v["emptyDir"]["sizeLimit"] for v in pod["volumes"] if "emptyDir" in v}, {"1Mi", "32Mi"})
 
     def refused_definition(self, definition, expected):
         """Helm refuses an experiment with this definition of a honeypot, in a copy of the chart."""

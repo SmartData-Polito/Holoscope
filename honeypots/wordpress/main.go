@@ -1,6 +1,6 @@
 // Command wordpress is a WordPress honeypot. It replays the answers recorded from a genuine WordPress site
 // (a persona, see make-persona.sh) and writes every request to standard output as one JSON object per line.
-// Data from clients is logged and compared with the recorded requests.
+// Data from clients is logged and compared with the recorded requests. Files from clients are kept in a directory.
 package main
 
 import (
@@ -23,11 +23,13 @@ import (
 	"math/big"
 	"net"
 	"net/http/httputil"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
+	"syscall"
 	"time"
 	"unicode/utf8"
 )
@@ -44,6 +46,7 @@ const (
 	idleTimeout    = 5 * time.Second  // wait for the next request
 	requestTimeout = 60 * time.Second // whole exchange of one request
 	sendBuffer     = 64 << 10         // bytes of answers that the system holds for a client until it reads them
+	receiveBuffer  = 64 << 10         // bytes from a client that the system holds until the program reads them
 	answerPiece    = 16 << 10         // bytes of an answer in one write
 	maxAhead       = 64 << 10         // bytes of requests held for a connection while earlier requests are answered
 	stallTime      = time.Second / 10 // wait of a write for the client. Then more than maxAhead ends the connection.
@@ -72,8 +75,11 @@ type Event struct {
 	Status     int         `json:"status"`
 	Username   string      `json:"username,omitempty"`
 	Password   string      `json:"password,omitempty"`
+	Login      string      `json:"login,omitempty"` // accepted or refused
+	User       string      `json:"user,omitempty"`  // account of the session that sent the request
 	Plugin     string      `json:"plugin,omitempty"`
-	Action     string      `json:"action,omitempty"` // AJAX action or XML-RPC method
+	Action     string      `json:"action,omitempty"` // AJAX action, XML-RPC method or action of a page
+	Files      []File      `json:"files,omitempty"`  // files in the body
 }
 
 // Request is a parsed HTTP request. Parsing is lenient: whatever Apache would refuse is marked as malformed.
@@ -83,6 +89,18 @@ type Request struct {
 	Headers                 [][2]string
 	Body                    []byte
 	Malformed, Secure       bool
+	Fields                  url.Values // fields of a multipart body
+	Files                   []File     // files in the body
+	user, token             string     // of the session
+}
+
+// form returns the fields of the body.
+func (r *Request) form() url.Values {
+	if r.Fields != nil {
+		return r.Fields
+	}
+	values, _ := url.ParseQuery(string(r.Body))
+	return values
 }
 
 func (r *Request) header(name string) string {
@@ -107,9 +125,9 @@ func (m *memory) take(n int) bool {
 
 // connection limits the memory that one client occupies in the buffers of the system, which no limit of the program
 // counts. The send buffer has a fixed size, so the system holds sendBuffer bytes of answers that the client does not
-// read. The receive buffer keeps its size, which the client sees in the TCP window. fill takes the bytes of the client
-// as they arrive, so that requests sent during an answer do not wait in the receive buffer, and holds maxAhead bytes.
-// A client that sends more while a write has waited stallTime for it is disconnected.
+// read. bind sets the size of the receive buffer. fill takes the bytes of the client as they arrive, so that requests
+// sent during an answer do not wait in the receive buffer, and holds maxAhead bytes. A client that sends more while a
+// write has waited stallTime for it is disconnected.
 type connection struct {
 	net.Conn
 	mutex   sync.Mutex
@@ -225,6 +243,7 @@ type server struct {
 	sources map[string]int
 	slots   chan struct{}
 	bodies  memory
+	uploads *uploads
 }
 
 // admit counts the connections of a client address and refuses those above the limit.
@@ -246,15 +265,20 @@ func (s *server) release(address string) {
 	}
 }
 
-func (s *server) write(e *Event) {
-	line, err := json.Marshal(e)
-	if err != nil {
-		log.Printf("event not written: %v", err)
-		return
-	}
+// write writes an event with the body of its request. One event at a time is encoded, because its text has several
+// times the size of the body.
+func (s *server) write(e *Event, body []byte) {
 	s.mutex.Lock()
 	defer s.mutex.Unlock()
-	s.out.Write(append(line, '\n'))
+	if utf8.Valid(body) {
+		e.Body = string(body)
+	} else {
+		e.BodyRaw = base64.StdEncoding.EncodeToString(body)
+	}
+	if err := json.NewEncoder(s.out).Encode(e); err != nil {
+		log.Printf("event not written: %v", err)
+	}
+	e.Body, e.BodyRaw = "", ""
 }
 
 // skipEmptyLines discards the line ends before a request line (RFC 9112, section 2.2). The end of a chunked body leaves one.
@@ -290,9 +314,10 @@ func readHead(r *bufio.Reader) ([]byte, error) {
 	}
 }
 
-// readBody reads and hashes the body and stores its first bytes in the event.
-func readBody(r *bufio.Reader, req *Request, e *Event, m *memory) error {
+// readBody reads and hashes the body, stores its first bytes in the request and gives all of it to the search for files.
+func readBody(r *bufio.Reader, req *Request, e *Event, m *memory, u *uploads) error {
 	var src io.Reader
+	length := int64(-1)
 	if strings.Contains(strings.ToLower(req.header("Transfer-Encoding")), "chunked") {
 		src = httputil.NewChunkedReader(r)
 	} else if v := req.header("Content-Length"); v != "" {
@@ -301,11 +326,12 @@ func readBody(r *bufio.Reader, req *Request, e *Event, m *memory) error {
 			req.Malformed = true
 			return errors.New("invalid length")
 		}
-		src = io.LimitReader(r, n)
+		src, length = io.LimitReader(r, n), n
 	} else {
 		return nil
 	}
 	sum := sha256.New()
+	files := u.extractor(req)
 	buffer := make([]byte, 4<<10)
 	var err error
 	for err == nil && e.BodyBytes < maxBody {
@@ -313,22 +339,24 @@ func readBody(r *bufio.Reader, req *Request, e *Event, m *memory) error {
 		n, err = src.Read(buffer)
 		sum.Write(buffer[:n])
 		e.BodyBytes += int64(n)
+		if files != nil && n > 0 {
+			files.write(buffer[:n])
+		}
 		if n > 0 && !e.Truncated && len(req.Body)+n <= maxStored && m.take(n) {
 			req.Body = append(req.Body, buffer[:n]...)
 		} else if n > 0 {
 			e.Truncated = true
 		}
 	}
+	if files != nil {
+		files.finish(err == io.EOF && (length < 0 || e.BodyBytes == length))
+		e.Files = req.Files
+	}
 	if err == io.EOF {
 		err = nil
 	}
 	if e.BodyBytes > 0 {
 		e.BodySHA256 = hex.EncodeToString(sum.Sum(nil))
-	}
-	if utf8.Valid(req.Body) {
-		e.Body = string(req.Body)
-	} else {
-		e.BodyRaw = base64.StdEncoding.EncodeToString(req.Body)
 	}
 	if err == nil && e.BodyBytes >= maxBody {
 		err = errors.New("body too long")
@@ -355,7 +383,7 @@ func (s *server) serve(c net.Conn, secure bool) {
 		if err := t.Handshake(); err != nil {
 			e := base
 			e.Time, e.Answer = now(), "tls-failed"
-			s.write(&e)
+			s.write(&e, nil)
 			return
 		}
 		base.SNI = t.ConnectionState().ServerName
@@ -370,7 +398,7 @@ func (s *server) serve(c net.Conn, secure bool) {
 			if n == 1 {
 				e := base
 				e.Time, e.Answer = now(), "no-request"
-				s.write(&e)
+				s.write(&e, nil)
 			}
 			return
 		}
@@ -387,7 +415,7 @@ func (s *server) serve(c net.Conn, secure bool) {
 			if strings.EqualFold(req.header("Expect"), "100-continue") {
 				io.WriteString(c, "HTTP/1.1 100 Continue\r\n\r\n")
 			}
-			err = readBody(r, req, &e, &s.bodies)
+			err = readBody(r, req, &e, &s.bodies, s.uploads)
 		}
 		e.Method, e.Target, e.Version, e.Headers = req.Method, req.Target, req.Version, req.Headers
 		if req.Malformed || !utf8.Valid(head) {
@@ -397,8 +425,9 @@ func (s *server) serve(c net.Conn, secure bool) {
 		keep := err == nil && !req.Malformed && req.Version == "HTTP/1.1" && n < maxRequests &&
 			!strings.EqualFold(req.header("Connection"), "close")
 		e.Status = answer.code()
-		s.write(&e)
+		s.write(&e, req.Body)
 		s.bodies.used.Add(int64(-len(req.Body)))
+		req.Body = nil
 		answer.encode(w, req, time.Now(), keep)
 		if w.Flush() != nil || !keep {
 			return
@@ -462,8 +491,16 @@ func certificate(name string) (tls.Certificate, error) {
 
 // bind listens on the address without TCP keepalive, which Go enables with a probe every 15 s. The deadlines of a
 // connection end it earlier, and gVisor sends the probes of a connection for a minute after its close.
+// The listening socket gives its receive buffer to the connections, so the limit is valid before the program accepts
+// them. A client sees it in the TCP window, which stays near the 64 KiB that Linux announces.
 func bind(address string) (net.Listener, error) {
-	config := net.ListenConfig{KeepAlive: -1}
+	config := net.ListenConfig{KeepAlive: -1, Control: func(_, _ string, c syscall.RawConn) error {
+		var failed error
+		err := c.Control(func(fd uintptr) {
+			failed = syscall.SetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF, receiveBuffer)
+		})
+		return errors.Join(err, failed)
+	}}
 	return config.Listen(context.Background(), "tcp", address)
 }
 
@@ -471,6 +508,7 @@ func main() {
 	persona := flag.String("persona", "/persona", "directory with persona.json and answers.json")
 	plain := flag.String("http", ":8080", "address for HTTP")
 	secure := flag.String("https", ":8443", "address for HTTPS. An empty value disables it.")
+	kept := flag.String("uploads", "/uploads", "directory for the files from clients. An empty value disables it.")
 	checking := flag.Bool("check", false, "test that the running program accepts connections, and end with 0 if it does")
 	flag.Parse()
 	if *checking {
@@ -484,6 +522,9 @@ func main() {
 		log.Fatal(err)
 	}
 	s := &server{site: site, out: os.Stdout, sources: map[string]int{}, slots: make(chan struct{}, maxConnections)}
+	if *kept != "" {
+		s.uploads = newUploads(*kept)
+	}
 	failed := make(chan error)
 	l, err := bind(*plain)
 	if err != nil {

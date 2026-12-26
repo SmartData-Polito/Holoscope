@@ -82,8 +82,9 @@ A directory begins with `/` and has letters, digits, `.`, `_`, `-` and `/`. Each
 `platform_honeypot_limits` of the [inventory](deployment.md#controller), by default 2 processors, 1Gi of memory and 1Gi of
 `ephemeral-storage`.
 
-The WordPress honeypot needs a [persona](../honeypots/wordpress/README.md), the recorded answers of a site. The
-inventory gives each persona a name in `platform_contents`, and the experiment uses this name:
+The WordPress honeypot needs a [persona](../honeypots/wordpress/README.md), the recorded answers of a site. The setting
+`passwords` of the persona opens its administration to clients that find a password. The inventory gives each persona a
+name in `platform_contents`, and the experiment uses this name:
 
 ```yaml
 honeypot: wordpress

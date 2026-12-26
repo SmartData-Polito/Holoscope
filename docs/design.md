@@ -202,7 +202,8 @@ collect:
 | Cowrie | `events` | Log of Cowrie: connections, logins, commands, downloads |
 | | `output` | Messages of the program |
 | | `downloads`, `tty` (files) | Files that attackers fetch or upload, and recordings of their terminals |
-| WordPress | `events` | Requests |
+| WordPress | `events` | Requests, with the results of logins and the names of uploaded files |
+| | `uploads` (files) | Files that clients upload, see [Files from clients](../honeypots/wordpress/README.md#files-from-clients) |
 | Responder | `events` | Connections with their first message |
 
 The program copies new lines five times a second and stores them on the disk of the sensor. The file

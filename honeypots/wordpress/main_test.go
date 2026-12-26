@@ -38,6 +38,7 @@ func testSite() *Site {
 	a := s.answers["admin"]
 	a.Headers = append(a.Headers, [2]string{"Location", "http://site.example/wp-login.php?redirect_to=http%3A%2F%2Fsite.example%2Fwp-admin%2F&reauth=1"})
 	s.answers["admin"] = a
+	s.prepare()
 	return s
 }
 
@@ -49,15 +50,38 @@ func TestLoadSite(t *testing.T) {
 	z := gzip.NewWriter(&compressed)
 	z.Write(answers)
 	z.Close()
-	for name, content := range map[string][]byte{"answers.json": answers, "answers.json.gz": compressed.Bytes()} {
+	packed := map[string]any{}
+	for name, a := range want.answers {
+		packed[name] = map[string]any{"status": a.Status, "headers": a.Headers, "body": []int{0, 1}}
+	}
+	packed["front"] = map[string]any{"status": "HTTP/1.1 200 OK", "body": []int{2, 1, 3, 1}}
+	pieces, _ := json.Marshal(map[string]any{"pieces": []string{"a", "", "front http://", "site.example/"}, "answers": packed})
+	packed["front"] = map[string]any{"status": "HTTP/1.1 200 OK", "body": []int{4}}
+	outside, _ := json.Marshal(map[string]any{"pieces": []string{"a", "", "front http://", "site.example/"}, "answers": packed})
+	for name, content := range map[string][]byte{"answers.json": answers, "answers.json.gz": compressed.Bytes(), "./answers.json": pieces} {
 		dir := t.TempDir()
 		os.WriteFile(filepath.Join(dir, "persona.json"), settings, 0o600)
 		if _, err := loadSite(dir); err == nil {
 			t.Error("a persona without answers is valid")
 		}
 		os.WriteFile(filepath.Join(dir, name), content, 0o600)
-		if s, err := loadSite(dir); err != nil || s.Host != want.Host || s.answers["front"].Body != want.answers["front"].Body {
-			t.Errorf("%s: %v %v", name, s, err)
+		if s, err := loadSite(dir); err != nil || s.Host != want.Host || s.answers["front"].text() != want.answers["front"].Body {
+			t.Errorf("%s: %v", name, err)
+		} else if len(s.key) != 32 || bytes.Equal(s.key, make([]byte, 32)) {
+			t.Errorf("%s: the key of the sessions is not random", name)
+		}
+	}
+	for text, settings := range map[string]string{
+		"has a piece 4 of 4": `{"host":"a","users":["anna"]}`, "who is not in users": `{"host":"a","users":["anna"],"passwords":{"eve":["x"]}}`,
+		`no valid answer "login-accepted"`: `{"host":"a","users":["anna"],"passwords":{"anna":["x"]}}`} {
+		dir, content := t.TempDir(), answers
+		if strings.Contains(text, "piece") {
+			content = outside
+		}
+		os.WriteFile(filepath.Join(dir, "persona.json"), []byte(settings), 0o600)
+		os.WriteFile(filepath.Join(dir, "answers.json"), content, 0o600)
+		if _, err := loadSite(dir); err == nil || !strings.Contains(err.Error(), text) {
+			t.Errorf("%s: %v", text, err)
 		}
 	}
 }
@@ -82,9 +106,15 @@ func (c *memoryConn) SetWriteDeadline(time.Time) error { return nil }
 // exchange sends raw bytes to the honeypot and returns what it sent back and logged.
 func exchange(t testing.TB, site *Site, raw string) (string, []Event) {
 	t.Helper()
+	return exchangeWith(t, &server{site: site}, raw)
+}
+
+func exchangeWith(t testing.TB, s *server, raw string) (string, []Event) {
+	t.Helper()
 	var out bytes.Buffer
 	c := &memoryConn{Reader: strings.NewReader(raw)}
-	(&server{site: site, out: &out}).serve(c, false)
+	s.out = &out
+	s.serve(c, false)
 	var events []Event
 	for d := json.NewDecoder(&out); d.More(); {
 		var e Event
@@ -439,6 +469,7 @@ func FuzzExchange(f *testing.F) {
 	f.Add(post("/xmlrpc.php", "text/xml", "<methodName>system.multicall</methodName>"))
 	f.Add("POST /wp-login.php HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\n\r\n5\r\nlog=a\r\n0\r\n\r\n")
 	f.Add("GET /\xff\xfe HTTP/1.0\r\n\r\n")
+	f.Add(post("/xmlrpc.php", "text/xml", "<methodName>wp.getUsersBlogs</methodName><params><param><value>a</value></param><param><value>b</value></param></params>"))
 	site := testSite()
 	f.Fuzz(func(t *testing.T, raw string) {
 		answer, events := exchange(t, site, raw)
@@ -453,7 +484,7 @@ func FuzzExchange(f *testing.F) {
 	})
 }
 
-func TestConnectionsHaveNoKeepalive(t *testing.T) {
+func TestSocketOptions(t *testing.T) {
 	l, err := bind("127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -473,13 +504,17 @@ func TestConnectionsHaveNoKeepalive(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	enabled := -1
+	enabled, size := -1, 0
 	if err := raw.Control(func(fd uintptr) {
 		enabled, _ = syscall.GetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_KEEPALIVE)
+		size, _ = syscall.GetsockoptInt(int(fd), syscall.SOL_SOCKET, syscall.SO_RCVBUF)
 	}); err != nil {
 		t.Fatal(err)
 	}
 	if enabled != 0 {
 		t.Fatalf("SO_KEEPALIVE is %d", enabled)
+	}
+	if size != 2*receiveBuffer { // Linux reports the double value
+		t.Fatalf("SO_RCVBUF is %d", size)
 	}
 }

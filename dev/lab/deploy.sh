@@ -58,7 +58,8 @@ for job in $(jobs -p); do wait "$job"; done
 "$here/lab.sh" ssh internet 'cat gateway/certificate.pem' | "$here/lab.sh" ssh controller '
   sudo tee /usr/local/share/ca-certificates/lab-gateway.crt >/dev/null; sudo update-ca-certificates >/dev/null 2>&1; sudo mkdir -p /etc/holoscope
   printf "AWS_ACCESS_KEY_ID=lab\nAWS_SECRET_ACCESS_KEY=lab\n" | sudo tee /etc/holoscope/s3.env >/dev/null'
-[[ -d $LAB_STATE/persona ]] || "$root/honeypots/wordpress/make-persona.sh" "$root/honeypots/wordpress/persona.example.json" "$LAB_STATE/persona"
+# A persona of a release before 2.1.0 has no passwords.
+grep -qs '"passwords"' "$LAB_STATE/persona/persona.json" || "$root/honeypots/wordpress/make-persona.sh" "$root/honeypots/wordpress/persona.example.json" "$LAB_STATE/persona"
 
 cd "$root"
 ansible-playbook -i "$here/inventory.yml" site.yml "$@"

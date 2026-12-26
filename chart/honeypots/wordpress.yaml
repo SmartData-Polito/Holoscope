@@ -3,8 +3,11 @@ content: /persona  # an experiment names the Secret with the persona in settings
 ports:
   - {port: 80, targetPort: 8080}
   - {port: 443, targetPort: 8443}
-collect: {output: events}
+writable: {/uploads: 32Mi}  # files from clients. The program keeps 24 MiB. The volume counts as memory of the container.
+collect:
+  output: events
+  files: {uploads: /uploads}
 check: {command: [/wordpress, -check]}
 resources:
-  requests: {cpu: 50m, memory: 32Mi}
-  limits: {cpu: "1", memory: 192Mi, ephemeral-storage: 64Mi}
+  requests: {cpu: 50m, memory: 64Mi}
+  limits: {cpu: "1", memory: 384Mi, ephemeral-storage: 64Mi}

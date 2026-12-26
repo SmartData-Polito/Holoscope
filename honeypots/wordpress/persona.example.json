@@ -2,5 +2,7 @@
   "host": "shop.example",
   "title": "Garden Notes",
   "users": ["editor", "marta"],
-  "plugins": {"updraftplus": "1.22.1", "wp-file-manager": "6.0"}
+  "passwords": {"editor": ["garden2024", "editor123"]},
+  "theme": "twentytwentyone",
+  "plugins": {"updraftplus": "1.22.1", "contact-form-7": "5.3.1", "classic-editor": "1.6.3"}
 }

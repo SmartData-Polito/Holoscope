@@ -203,6 +203,10 @@ information about it. The program treats all files as data of an attacker:
 
 - It opens regular files below the volume of the pod. Links, pipes and devices cause an event.
 - It copies content without executing it, and stores captured files under the checksum of their content.
+- The WordPress honeypot keeps the files that clients upload. It writes them under their checksum, starts no process and
+  sends no uploaded content to a client, see
+  [Files from clients](../honeypots/wordpress/README.md#files-from-clients). It has no outbound access, so any connection
+  that it opens leads to its quarantine.
 - Its limits apply to the size of lines and files and to their number. The volumes limit the memory, and the limit
   `ephemeral-storage` of the honeypot the disk space of the container output. The cluster replaces a pod that exceeds
   it at its next measurement: a honeypot that writes at full speed can use more than 1 GB for some seconds. The chart
