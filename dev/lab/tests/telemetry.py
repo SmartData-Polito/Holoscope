@@ -179,19 +179,30 @@ def check_attack():
     expect("telemetry: the other machines are not affected", not examine("controller") and not examine("sensor-1"), len(files("sensor-1")))
     ssh("sensor-2", f"sudo sh -c {shlex.quote(f'cd {FOLDER}/ready; rm -f {refused} telemetry-20261202T000000Z-00000001.jsonl ..sensor-1')}")
 
-    # A flood of the journal, and a lost state.
-    flood = now("sensor-2")
-    text = "x" * 900
-    ssh("sensor-2", f"for i in $(seq 1 25); do yes {text} | head -n 1000 | logger -t flood; sleep 1; done", timeout=120)
-    wait_for("left out", lambda: lines("sensor-2", "metrics", flood)[-1]["left_out"].get("journal", {}).get("lines", 0) > 10000, 420, 5)
-    metrics = lines("sensor-2", "metrics", flood)
-    size = sum(len(data) for name, data in files("sensor-2"))
-    expect("telemetry: a flood of the journal is counted, and its bytes have a limit", metrics and metrics[-1]["left_out"].get("journal", {}).get("lines", 0) > 10000 and
-           size < 40 << 20 and max(e["lag"] for e in metrics) > 0,
-           f"{metrics[-1]['left_out'] if metrics else None}, {size >> 20} MiB stored, lag {[e['lag'] for e in metrics]}")
     ssh("sensor-2", f"sudo sh -c 'systemctl stop {unit}; rm {FOLDER}/state.json; systemctl start {unit}'")
     seconds = wait_for("new chain", lambda: "new chain" in examine("sensor-2"), ARRIVAL + 30, 5)
     expect("telemetry: a sensor that loses its state begins another chain", seconds is not None, examine("sensor-2"))
+
+
+def check_flood():
+    """Very many lines at sensor-2: each one is stored or counted, however long the program needs for them."""
+    start, number, text = now("sensor-2"), 25000, "x" * 900
+
+    def left_out(line):
+        return line["left_out"].get("journal", {}).get("lines", 0)
+    before = left_out(lines("sensor-2", "metrics")[-1])
+    ssh("sensor-2", f"for i in $(seq 1 25); do yes {text} | head -n {number // 25} | logger -t flood; sleep 1; done", timeout=120)
+
+    def found():
+        stored = sum(e.get("identifier") == "flood" for e in lines("sensor-2", "journal", start))
+        return stored, left_out(lines("sensor-2", "metrics", start)[-1]) - before
+    wait_for("lines of the flood", lambda: sum(found()) >= number, 480, 5)
+    stored, counted = found()
+    size, lag = sum(len(data) for _, data in files("sensor-2")), [e["lag"] for e in lines("sensor-2", "metrics", start)]
+    # Other lines of these minutes can be above the limit as well.
+    expect("telemetry: each line of a flood of the journal is stored or counted, and the stored bytes have a limit",
+           number <= stored + counted < number + 1000 and counted > 10000 and size < 40 << 20,
+           f"{stored} lines stored, {counted} counted, {size >> 20} MiB, seconds behind {lag}")
 
 
 def check_costs():
@@ -219,4 +230,5 @@ def run():
     check_restarts()
     check_cut()
     check_attack()
+    check_flood()
     check_costs()
