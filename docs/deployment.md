@@ -143,6 +143,7 @@ To return to the former release, run its playbook. K3s supports this while the f
 | Restarts after failed checks | `kubectl get pods -A` (column `RESTARTS`), and the events of [Checks](design.md#checks) |
 | Silence a honeypot or a sensor | See [Reactions](containment.md#reactions) |
 | Result of the collection and of the upload | `systemctl status holoscope-collect holoscope-upload` |
+| Refused requests of a sensor, changes in the cluster | See [Record of the requests](containment.md#record-of-the-requests) |
 | SSH to a sensor | Address `control_address` of the sensor |
 | A sensor is missing in `kubectl get nodes` | Run the playbook for the controller and this sensor, as for a [new sensor](#new-sensor) |
 

@@ -43,14 +43,15 @@ def collect():
 
 
 def hashes(machine, folder):
-    """Return {file name: SHA-256}. The folder can be a pattern."""
-    lines = ssh(machine, f"sudo sh -c 'find {folder} -type f -exec sha256sum {{}} +'", timeout=120).split("\n")
+    """Return {file name: SHA-256 of the content}. The name of a compressed file has no ".zst". The folder can be a pattern."""
+    each = 'for f; do case $f in *.zst) echo "$(zstd -q -d -c "$f" | sha256sum | cut -c1-64) ${f%.zst}" ;; *) sha256sum "$f" ;; esac; done'
+    lines = ssh(machine, f"sudo sh -c {shlex.quote(f'find {folder} -type f -exec sh -c {shlex.quote(each)} sh {{}} +')}", timeout=120).split("\n")
     return {line.split()[1].split("/")[-1]: line.split()[0] for line in lines if line}
 
 
 def stored_lines(pattern, start, sensor="sensor-1"):
     """JSON objects since this time, from the files in raw/logs that begin with this name."""
-    lines = ssh("controller", f"sudo sh -c 'cat {STORE}/raw/logs/site={SITE[sensor]}/sensor={sensor}/date=*/{pattern}-2*.jsonl'").splitlines()
+    lines = ssh("controller", f"sudo sh -c 'zstd -q -d -c {STORE}/raw/logs/site={SITE[sensor]}/sensor={sensor}/date=*/{pattern}-2*.jsonl.zst'").splitlines()
     return [e for e in map(json.loads, lines) if e.get("@timestamp", e.get("timestamp", "")) >= start]
 
 
@@ -119,9 +120,9 @@ def check_tampering():
     time.sleep(3)
     finish()
     result = collect()
-    text = ssh("controller", f"sudo sh -c 'cat {STORE}/raw/logs/site=lab-1/sensor=sensor-1/date=*/ssh-events-2*.jsonl'")
+    text = ssh("controller", f"sudo sh -c 'zstd -q -d -c {STORE}/raw/logs/site=lab-1/sensor=sensor-1/date=*/ssh-events-2*.jsonl.zst'")
     files = hashes("controller", f"{STORE}/raw/files")
-    leaked = ssh("controller", f"sudo grep -rlE 'root:[*!$]' {STORE}/raw/logs {STORE}/raw/files; echo end")
+    leaked = ssh("controller", f"sudo find {STORE}/raw/logs {STORE}/raw/files -name '*.zst' -exec zstd -q -d -c {{}} + | grep -a -m 1 -E 'root:[*!$]'; echo end")
     errors = [json.loads(line) for line in ssh("sensor-1", "sudo sh -c 'cat /var/lib/holoscope/logs/events/*.jsonl'").splitlines()]
     errors = [e for e in errors if e["event"] == "source-refused" and e["@timestamp"] >= start]
     expect("a changed log and planted files are data", out == "" and result["problems"] == [] and "data_base64" in text and
@@ -194,8 +195,10 @@ def run():
     for path in ROOT_EVENTS:
         ssh("sensor-1", f"sudo tee {path}", event)
     finish()
-    before = on_sensors(lambda s: hashes(s, READY))
+    before, start = on_sensors(lambda s: hashes(s, READY)), now()
     result = collect()
+    plain = ssh("controller", f"sudo find {STORE}/raw -type f -newermt {start} ! -name '*.zst'")
+    expect("the controller compresses each file that it stores", result["files"] > 0 and plain == "", f"{result['files']} files, plain: {plain[:200]!r}")
     stored = {s: hashes("controller", f"{STORE}/raw/*/site={SITE[s]}/sensor={s}") for s in SENSORS}  # both can have the same name
     missing = {s: b.items() - stored[s].items() for s, b in before.items()}
     expect("all recordings are stored with the same content", result["problems"] == [] and all(before.values()) and not any(missing.values()),

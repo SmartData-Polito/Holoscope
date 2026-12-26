@@ -1,0 +1,56 @@
+# Requests to the API of the cluster that the controller records in /var/lib/rancher/k3s/server/logs/audit.log: each change,
+# and each request of a sensor outside its routine, also a refused one. A line has the identity, the action, the object,
+# the address of the sender and the answer, without content. The first rule that fits a request decides.
+apiVersion: audit.k8s.io/v1
+kind: Policy
+omitStages: [RequestReceived]
+rules:
+  - {level: None, verbs: [get], nonResourceURLs: [/healthz*, /livez*, /readyz*, /version, /openapi*, /api, /api/*, /apis, /apis/*]}
+
+  # Routine of each sensor, for its own objects only
+{% for sensor in groups['sensors'] | default([]) | sort %}
+  - level: None
+    users: ["system:node:{{ sensor }}"]
+    verbs: [get, patch, update]
+    resources:
+      - {group: coordination.k8s.io, resources: [leases], resourceNames: ["{{ sensor }}"]}
+      - {group: "", resources: [nodes, nodes/status], resourceNames: ["{{ sensor }}"]}
+  - level: None
+    users: ["system:serviceaccount:holoscope:agent-{{ sensor }}"]
+    namespaces: ["{{ sensor }}"]
+    verbs: [list]
+    resources: [{group: "", resources: [pods]}, {group: holoscope.io, resources: [experiments]}]
+  - level: None
+    users: ["system:serviceaccount:holoscope:agent-{{ sensor }}"]
+    namespaces: ["{{ sensor }}"]
+    verbs: [patch]
+    resources: [{group: holoscope.io, resources: [experiments/status]}]
+{% endfor %}
+
+  # Objects that every sensor may read, and the events of Kubernetes
+  - level: None
+    userGroups: ["system:nodes"]
+    verbs: [list, watch]
+    resources:
+      - {group: "", resources: [nodes, pods, services]}
+      - {group: node.k8s.io, resources: [runtimeclasses]}
+      - {group: storage.k8s.io, resources: [csidrivers]}
+  - level: None
+    users: ["system:k3s-controller"]
+    verbs: [get, list, watch]
+    resources:
+      - {group: "", resources: [nodes, pods, namespaces, services, endpoints]}
+      - {group: discovery.k8s.io, resources: [endpointslices]}
+      - {group: networking.k8s.io, resources: [networkpolicies]}
+  - level: None
+    verbs: [create, patch, update]
+    resources: [{group: "", resources: [events]}, {group: events.k8s.io, resources: [events]}]
+
+  # What the programs of the controller and its administrators read, and the leases of these programs
+{% for who in ['userGroups: ["system:masters"]', 'userGroups: ["system:serviceaccounts:kube-system"]',
+               'users: ["system:kube-controller-manager", "system:kube-scheduler"]'] %}
+  - {level: None, {{ who }}, verbs: [get, list, watch]}
+  - {level: None, {{ who }}, resources: [{group: coordination.k8s.io, resources: [leases]}]}
+{% endfor %}
+
+  - {level: Metadata}

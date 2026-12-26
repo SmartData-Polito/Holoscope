@@ -1,7 +1,9 @@
 """An attacker is root on sensor-2 and uses all its credentials against the cluster, the controller and sensor-1."""
 import json
 
-from common import active, expect, kubectl, on_sensors, pods, program, quick, ssh, wait_for
+from common import active, expect, kubectl, now, on_sensors, pods, program, quick, ssh, wait_for
+
+AUDIT = "/var/lib/rancher/k3s/server/logs/audit.log"
 
 
 def run():
@@ -9,10 +11,20 @@ def run():
     counters = "sudo nft -j list counters table inet holoscope"
     pod = pods("ssh")["sensor-1", "ssh"][0][0]
     brakes = kubectl("get experiments -A -o jsonpath='{.items[*].spec}'")
+    start = now()
     r = json.loads(ssh("sensor-2", f"sudo python3 - sensor-2 sensor-1 {pod}", program("sensor_root.py")))
     for what, (code, message) in r["refused"].items():
         refused = code in (401, 403) or "denied request" in message or "does not match auth node name" in message
         expect(f"the attacker cannot {what}", refused, f"{code} {message}")
+    lines = [json.loads(line) for line in ssh("controller", f"sudo grep -h -F 10.99.0.3 {AUDIT}").splitlines()]
+    lines = [e for e in lines if e["requestReceivedTimestamp"] >= start[:-1] and e["sourceIPs"] == ["10.99.0.3"]]
+    recorded = {(e["requestURI"], e["responseStatus"]["code"]) for e in lines if "responseStatus" in e}
+    # K3s answers the paths below /v1-k3s itself, without the API of the cluster.
+    asked = {what: (path, r["refused"][what][0]) for what, path in r["requests"].items() if not path.startswith("/v1-k3s/")}
+    missing = {what: request for what, request in asked.items() if request not in recorded}
+    expect("the controller records each refused request, with the address of the sensor", asked and not missing, f"{len(asked)} requests, missing: {missing}")
+    routine = [e for e in lines if e.get("objectRef", {}).get("resource") == "leases"]
+    expect("the record leaves out the routine of the sensor", not routine, f"{len(lines)} lines, {routine[:1]}")
     for what in ("give the other sensor an owner that does not exist", "give the other sensor a finalizer", "give the other sensor an annotation"):
         code, message = r["refused"][what]
         expect(f"the policy of the cluster refuses to {what}", code == 422 and "network settings of a sensor" in message, f"{code} {message}")

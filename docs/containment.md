@@ -177,6 +177,24 @@ The cluster gives a sensor these rights:
 The controller admits a new sensor with a token. The playbook deletes it after the start of the sensor, and the cluster after
 15 minutes. Afterwards the sensor has a certificate for its own name.
 
+### Record of the requests
+
+The controller records the requests to the API in `/var/lib/rancher/k3s/server/logs/audit.log`, one JSON object on each line:
+
+- each change in the cluster, also one of an administrator,
+- each request of a sensor outside its routine, with the answer. A taken-over sensor that tries its credentials on other
+  objects appears here with its address, and the answer 401, 403 or 422 for a refused request.
+
+The routine of a sensor is its lease, its own state, its own experiments, and the lists that every sensor may read. A line has
+the identity, the action, the object, the address of the sender and the answer, without content. All administrators use the
+identity of the controller, so the record does not tell them apart. A file has at most 50 MB, and the controller keeps 19 former
+files, compressed. Requests for certificates (`/v1-k3s`) go to K3s itself and are not in the record.
+
+```sh
+cd /var/lib/rancher/k3s/server/logs
+grep -E '"code":(401|403|422)' audit.log | jq -c '[.requestReceivedTimestamp, .sourceIPs[0], .user.username, .verb, .requestURI]'
+```
+
 ## Files of the honeypots
 
 A honeypot writes to volumes in memory. The program `logs` reads them on the sensor, see

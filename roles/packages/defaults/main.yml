@@ -1,3 +1,3 @@
 packages: "{{ packages_sensor if inventory_hostname in groups['sensors'] else packages_controller }}"
 packages_sensor: [conntrack, nftables, tcpdump, wireguard-tools, wireshark-common, zstd]
-packages_controller: [nftables, wireguard-tools]
+packages_controller: [nftables, wireguard-tools, zstd]

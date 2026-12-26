@@ -182,7 +182,7 @@ address, and since when:
 An address belongs to the honeypot of the last `experiment` that lists it, until an `experiment` of this honeypot
 without the address, or its `experiment-ended`. The honeypot answers while the event has a `pod`, with the program of
 `image`. A captured address that no experiment lists gives no answer. In the storage these events are in `raw/events`,
-in the files `agent-DATE.jsonl`.
+in the files `agent-DATE.jsonl.zst`.
 
 ### Logs and captured files
 

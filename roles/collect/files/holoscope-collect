@@ -6,10 +6,10 @@ Usage: holoscope-collect [CONFIG]      default: /etc/holoscope/collect.json
   {"directory": "/srv/holoscope", "key": "/etc/holoscope/collect.key",
    "sensors": {"NAME": {"address": "ADDRESS", "site": "SITE", "port": 22}}}
 
-A file is stored as raw/KIND/site=SITE/sensor=NAME/date=YYYY-MM-DD/FILE after its SHA-256 matches the one of the sensor.
-The sensor then compares the checksum again and deletes the file. An interrupted transfer continues at the same
-position. The program writes the result of each sensor to state/NAME.json and ends with an error if a sensor or a file
-failed.
+A file is stored as raw/KIND/site=SITE/sensor=NAME/date=YYYY-MM-DD/FILE.zst, compressed with zstd, after its SHA-256
+matches the one of the sensor. The program decompresses the stored file once and compares the checksum again. The sensor
+then does the same with its copy and deletes it. An interrupted transfer continues at the same position. The program
+writes the result of each sensor to state/NAME.json and ends with an error if a sensor or a file failed.
 
 The program treats the data of a sensor as untrusted: it checks names and sizes, and stops a transfer that exceeds the
 announced size. A file has at most 5 GiB, the size of one upload. One sensor cannot stop the others: its round ends
@@ -46,6 +46,7 @@ LIST = 8 << 20     # bytes of the list of files that one round reads. The next r
 SILENCE = 300      # seconds without data that end a request
 PROBLEMS = 20      # problems of a round that are kept
 MESSAGE = 300      # characters of one problem that are kept
+LEVEL = 3          # of the compression. Level 9 makes packet captures 5 to 8 % smaller and needs five times the time.
 
 
 class CollectError(Exception):
@@ -72,6 +73,30 @@ def brief(error):
 def digest(path):
     with open(path, "rb") as f:
         return hashlib.file_digest(f, "sha256").hexdigest()
+
+
+def content_digest(path):
+    """Return the SHA-256 of the content of a compressed file."""
+    with subprocess.Popen(["zstd", "-q", "-d", "-c", path], stdin=subprocess.DEVNULL, stdout=subprocess.PIPE,
+                          stderr=subprocess.DEVNULL) as p:
+        value = hashlib.file_digest(p.stdout, "sha256").hexdigest()
+    return value if p.returncode == 0 else None
+
+
+def compress(source, target, expected):
+    """Write the compressed form of a file whose content has this checksum. The target is complete, or does not exist."""
+    unfinished = target + ".partial"
+    try:
+        r = subprocess.run(["zstd", "-q", "-f", f"-{LEVEL}", "-o", unfinished, source], stdin=subprocess.DEVNULL,
+                           stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        if r.returncode or content_digest(unfinished) != expected:
+            raise CollectError(f"{os.path.basename(target)}: not compressed: {r.stderr.decode('utf-8', 'replace').strip()[-200:] or 'other content'}")
+        sync(unfinished)
+        os.rename(unfinished, target)
+        sync(os.path.dirname(target))
+    finally:
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(unfinished)
 
 
 def sync(path):
@@ -150,8 +175,8 @@ class Sensor:
 
     def fetch(self, name, size):
         """Store one file and let the sensor confirm it. Return the number of bytes that were transferred."""
-        target = os.path.join(self.directory, place(self.site, self.name, name))
-        partial, transferred = target + ".partial", 0
+        plain = os.path.join(self.directory, place(self.site, self.name, name))
+        target, partial, transferred = plain + ".zst", plain + ".partial", 0
         self.partial.discard(partial)  # the sensor offers the file
         if not isinstance(size, int) or not 0 <= size <= LARGEST:
             raise CollectError(f"{name}: unexpected size {repr(size)[:40]}")
@@ -183,10 +208,12 @@ class Sensor:
                 if offset + transferred >= size:
                     os.remove(partial)  # the next round begins again
                 raise CollectError(f"{name}: the transfer is not complete or not correct")
-            os.rename(partial, target)
-            sync(os.path.dirname(target))
-        elif digest(target) != expected:
+            compress(partial, target, expected)
+            self.used += max(os.path.getsize(target), SMALLEST) - max(size, SMALLEST)
+        elif content_digest(target) != expected:
             raise CollectError(f"{name}: the storage has another file with this name, which is kept")
+        with contextlib.suppress(FileNotFoundError):
+            os.remove(partial)
         self.ask("done", name, expected)
         return transferred
 

@@ -117,7 +117,7 @@ attempts = {
     "report for the other sensor with the agent": ("agent", "PATCH", f"{HOLOSCOPE}/namespaces/{OTHER}/experiments/ssh/status",
                                                    {"status": {"state": "Refused"}}, MERGE),
 }
-out = {"refused": {}}
+out = {"refused": {}, "requests": {what: attempt[2] for what, attempt in attempts.items()}}
 for what, attempt in attempts.items():
     code, body = ask(*attempt)
     try:

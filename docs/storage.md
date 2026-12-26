@@ -1,30 +1,36 @@
 # Storage
 
-The controller fetches the recordings of all sensors every 10 minutes and sends them to an S3 storage.
+The controller fetches the recordings of all sensors every 10 minutes, compresses them and sends them to an S3 storage.
 
 ```
-raw/packets/site=SITE/sensor=NAME/date=YYYY-MM-DD/traffic-TIME.pcapng
-raw/dropped/site=SITE/sensor=NAME/date=YYYY-MM-DD/dropped-TIME.pcap
-raw/logs/site=SITE/sensor=NAME/date=YYYY-MM-DD/EXPERIMENT-SOURCE-TIME.jsonl
-raw/logs/site=SITE/sensor=NAME/date=YYYY-MM-DD/connections-TIME.jsonl
-raw/events/site=SITE/sensor=NAME/date=YYYY-MM-DD/SOURCE-DATE.jsonl
-raw/files/site=SITE/sensor=NAME/date=YYYY-MM-DD/SHA256
+raw/packets/site=SITE/sensor=NAME/date=YYYY-MM-DD/traffic-TIME.pcapng.zst
+raw/dropped/site=SITE/sensor=NAME/date=YYYY-MM-DD/dropped-TIME.pcap.zst
+raw/logs/site=SITE/sensor=NAME/date=YYYY-MM-DD/EXPERIMENT-SOURCE-TIME.jsonl.zst
+raw/logs/site=SITE/sensor=NAME/date=YYYY-MM-DD/connections-TIME.jsonl.zst
+raw/events/site=SITE/sensor=NAME/date=YYYY-MM-DD/SOURCE-DATE.jsonl.zst
+raw/files/site=SITE/sensor=NAME/date=YYYY-MM-DD/SHA256.zst
 ```
 
 `NAME` is the name of the sensor in the inventory, and `SITE` its place, `holoscope_site`. A sensor that moves to another
 place keeps its name and gets a new `holoscope_site`.
 
 The files in `raw/events` and `raw/logs` have one JSON object on each line. `raw/files` has programs and other files of
-attackers, named by the checksum of their content. [Design](design.md#recordings) describes the content. The packets of
-all addresses of a sensor are in the same files: the events `experiment` in `raw/events` state the honeypot of each
-address, see [Honeypot of an address](design.md#honeypot-of-an-address).
+attackers, named by the checksum of their content before the compression. [Design](design.md#recordings) describes the
+content. The packets of all addresses of a sensor are in the same files: the events `experiment` in `raw/events` state
+the honeypot of each address, see [Honeypot of an address](design.md#honeypot-of-an-address).
+
+Each file is one zstd frame with a checksum. `zstd -d FILE` restores the file of the sensor, and
+`zstd -d -c FILE | tcpdump -r -` reads a recording without a copy. The releases up to 2.0.1 stored the files without
+compression, under the same names without `.zst`.
 
 ## Collection
 
-`holoscope-collect` runs on the controller and connects to each sensor over SSH through the control network. Its key only
-starts the export program of the sensor. The collector compares the SHA-256 of each file with the sensor, which then deletes
-its copy. The events of the current day are in a file that still grows, and the collector fetches it on the next day. An
-interrupted transfer continues at the same position.
+`holoscope-collect` runs on the controller and connects to each sensor over SSH through the control network. Its key
+only starts the export program of the sensor. The collector compares the SHA-256 of each file with the sensor and
+compresses the file. It decompresses the result once and compares the checksum again. Then the sensor deletes its copy.
+The sensors do not compress, so that their processors stay free for the honeypots and the capture. The events of the
+current day are in a file that still grows, and the collector fetches it on the next day. An interrupted transfer
+continues at the same position.
 
 The files are in `collect_directory`, `/srv/holoscope` by default. `state/NAME.json` in this directory has the result of the
 last run. The collector pauses when less than 10 % of the disk is free. It refuses a file of more than 5 GiB, the largest

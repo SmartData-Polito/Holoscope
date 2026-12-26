@@ -9,5 +9,11 @@ write-kubeconfig-mode: "0600"
 bind-address: {{ control_controller }}
 advertise-address: {{ control_controller }}
 node-ip: {{ control_controller }}
+kube-apiserver-arg:
+  - audit-policy-file=/etc/rancher/k3s/audit.yaml
+  - audit-log-path=/var/lib/rancher/k3s/server/logs/audit.log
+  - audit-log-maxsize=50    # MB of a file. The former ones are compressed.
+  - audit-log-maxbackup=19  # former files, so the log has at most 1 GB of requests
+  - audit-log-compress=true
 kube-controller-manager-arg:
   - terminated-pod-gc-threshold=10  # pods that the kubelet has stopped for a limit, see container-log-max-size

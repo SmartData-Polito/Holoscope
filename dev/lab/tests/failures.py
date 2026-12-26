@@ -185,8 +185,9 @@ def power_failure():
     expect("a damaged recording is kept and reported, and the recording goes on", len(damaged) == 1 and
            {e["recording"] for e in starts} == {"connections", "dropped", "traffic"}, damaged)
     # The controller fetches the file when it is finished, and the sensor then deletes it.
-    found = [ssh(machine, f"sudo sh -c 'cat {place}/scan-events-*.jsonl' | grep -c '{marker}'") for machine, place in (
-        ("sensor-2", "/var/lib/holoscope/logs/*"), ("controller", "/srv/holoscope/raw/logs/*/sensor=sensor-2/*"))]
+    found = [ssh(machine, f"sudo sh -c '{files}' | grep -c '{marker}'") for machine, files in (
+        ("sensor-2", "cat /var/lib/holoscope/logs/*/scan-events-*.jsonl"),
+        ("controller", "zstd -q -d -c /srv/holoscope/raw/logs/*/sensor=sensor-2/*/scan-events-*.jsonl.zst"))]
     expect("a log line from before a power failure is stored once", sorted(found) == ["0", "1"], found)
     seen = ssh("sensor-2", "cat > /tmp/flows.py; sudo find /var/lib/holoscope/capture/ready -name 'traffic-*' -newermt "
                            f"'{start}' -print0 | sudo xargs -0 python3 /tmp/flows.py", program("flows.py"), timeout=300)

@@ -6,6 +6,7 @@ import io
 import json
 import os
 import shutil
+import subprocess
 import sys
 import tempfile
 import time
@@ -65,7 +66,7 @@ class Pair(unittest.TestCase):
         for d in (f"{self.home}/capture/ready", f"{self.home}/capture/events", f"{self.home}/events", f"{self.home}/logs/ready",
                   f"{self.home}/logs/files", f"{self.storage}/state"):
             os.makedirs(d)
-        self.data = os.urandom(3 << 20)
+        self.data, self.compressed = os.urandom(3 << 20), set()  # names of the compressed files that stored() has read
         self.write(f"capture/ready/{NAME}", self.data)
         self.sensor = collect.Sensor("sensor-1", "", "campus", {"directory": self.storage, "reserve_percent": 0,
                                                   "ssh": [sys.executable, "-c", SENSOR, self.home]})
@@ -91,8 +92,13 @@ class Pair(unittest.TestCase):
         found = {}
         for d, _, names in os.walk(f"{self.storage}/raw"):
             for n in names:
-                with open(os.path.join(d, n), "rb") as f:
-                    found[os.path.relpath(os.path.join(d, n), self.storage)] = f.read()
+                path = os.path.join(d, n)
+                with open(path, "rb") as f:
+                    data = f.read()
+                if n.endswith(".zst"):  # the name without the ending, and the content
+                    data = subprocess.run(["zstd", "-q", "-d", "-c", path], stdout=subprocess.PIPE, check=True).stdout
+                    self.compressed.add(n)
+                found[os.path.relpath(path, self.storage).removesuffix(".zst")] = data
         return found
 
     def at_sensor(self):
@@ -103,7 +109,7 @@ class Collect(Pair):
     def complete(self):
         good, state = self.run_once()
         self.assertTrue(good, state)
-        self.assertEqual(self.stored(), {STORED: self.data})
+        self.assertEqual((self.stored(), self.compressed), ({STORED: self.data}, {NAME + ".zst"}))
         self.assertFalse(self.at_sensor())
 
     def test_connection_uses_the_port_of_the_sensor(self):
@@ -144,7 +150,7 @@ class Collect(Pair):
                 if self.run_once()[0]:
                     break
             self.assertEqual(self.stored(), {STORED: self.data})
-            os.remove(os.path.join(self.storage, STORED))
+            os.remove(os.path.join(self.storage, STORED + ".zst"))
             self.write(f"capture/ready/{NAME}", self.data)
 
     def test_silent_sensor_is_an_error(self):
@@ -195,6 +201,50 @@ class Collect(Pair):
         self.fault("")
         self.assertEqual(self.run_once()[1]["files"], 2)
         self.assertEqual(sum(map(len, self.stored().values())), 2 * len(self.data))
+
+    def test_compressed_size_counts_in_the_share(self):
+        """Five files fit into the share of two and a half, because each uses less after its compression."""
+        for hour in range(11, 15):
+            self.write(f"capture/ready/traffic-20261220T{hour}0000Z.pcapng", bytes(len(self.data)))
+        self.write(f"capture/ready/{NAME}", bytes(len(self.data)))
+        self.share_of(2.5 * len(self.data))
+        self.assertEqual(self.run_once()[1]["files"], 5)
+        used = self.sensor.used
+        self.sensor.measure()
+        self.assertEqual((used, self.sensor.files), (self.sensor.used, 5))
+
+    def test_failed_compression_keeps_the_file_at_the_sensor(self):
+        """zstd fails, or writes another content. The complete transfer is used again."""
+        folder = os.path.join(self.home, "bin")
+        os.mkdir(folder)
+        former = os.environ["PATH"]
+        self.addCleanup(os.environ.__setitem__, "PATH", former)
+        zstd = shutil.which("zstd")
+        for script in ("echo no space left >&2; exit 1",
+                       f'for last; do :; done; case " $* " in *" -d "*) exec {zstd} "$@" ;; esac; echo other > "$last"; exec {zstd} "$@"'):
+            with open(f"{folder}/zstd", "w", encoding="utf-8") as f:
+                f.write("#!/bin/sh\n" + script + "\n")
+            os.chmod(f"{folder}/zstd", 0o755)
+            os.environ["PATH"] = f"{folder}:{former}"
+            good, state = self.run_once()
+            os.environ["PATH"] = former
+            self.assertFalse(good)
+            self.assertIn("not compressed", state["problems"][0])
+            self.assertTrue(self.at_sensor())
+            self.assertEqual(list(self.stored()), [STORED + ".partial"])
+        for _ in range(2):  # the second script has damaged the transferred file, which is fetched again
+            if self.run_once()[0]:
+                break
+        self.complete()
+
+    def test_transferred_file_beside_the_stored_one_is_deleted(self):
+        """The controller stopped after it stored the compressed file."""
+        self.fault("crash")
+        self.run_once()
+        with open(os.path.join(self.storage, STORED + ".partial"), "wb") as f:
+            f.write(self.data)
+        self.fault("")
+        self.complete()
 
     def test_small_files_count_in_the_share(self):
         os.remove(f"{self.home}/capture/ready/{NAME}")
