@@ -34,6 +34,7 @@
 - name: Start the services
   ansible.builtin.systemd_service: {name: "{{ item }}", state: started, enabled: true, daemon_reload: true}
   loop: "{{ telemetry_services }}"
+  when: not ansible_check_mode  # a run with --check has not installed the services that are new in this release
 
 # The times of the files decide, not the changes of this run: a former run can have ended after the change of a file.
 - name: Look for files that are newer than each running service

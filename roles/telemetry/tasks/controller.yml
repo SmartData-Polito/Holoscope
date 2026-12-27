@@ -12,11 +12,12 @@
   delay: 5
   changed_when: false
   no_log: true
+  when: not ansible_check_mode  # the token does not exist before the first installation
 
 - name: Install the token
   ansible.builtin.copy: {content: "{{ telemetry_token.stdout | b64decode }}", dest: /etc/holoscope/telemetry.token, owner: holoscope-telemetry, group: root, mode: "0400"}
   no_log: true
-  when: telemetry_token.stdout is defined  # a run with --check reads none
+  when: not ansible_check_mode
 
 - name: Install the configuration of the collection
   ansible.builtin.copy:

@@ -35,6 +35,7 @@ env -u HOLOSCOPE_IMAGES "$former/dev/lab/deploy.sh"
 # Only the machine "internet" restarts, for the access that the installation needs.
 "$here/lab.sh" down internet
 "$here/lab.sh" up --online internet
+"$here/deploy.sh" --check  # the dry run that docs/deployment.md describes for an update
 "$here/deploy.sh"
 "$here/lab.sh" down internet
 "$here/lab.sh" up internet

@@ -1,6 +1,6 @@
 # Builds the images of a version tag such as v2.0.0, tests them in the lab on empty machines and over the former release,
-# pushes the same images to ghcr.io, and creates a draft release. Sites are deployed from the computer that holds their inventories, so this workflow needs no credentials of
-# a site.
+# pushes the same images to ghcr.io, and creates a draft release. Sites are deployed from the computer that holds their
+# inventories, so this workflow needs no credentials of a site.
 name: Release
 on:
   push: {tags: ["v[0-9]+.[0-9]+.[0-9]+*"]}
@@ -8,7 +8,7 @@ permissions: {contents: read}
 concurrency: {group: "release-${{ github.ref }}"}
 defaults: {run: {shell: bash}}
 env:
-  FORMER: v2.0.1  # the release that sites run before this one, where the job "upgrade" starts
+  FORMER: v2.1.1  # the release that sites run before this one, where the job "upgrade" starts
 jobs:
   build:
     runs-on: ubuntu-24.04
