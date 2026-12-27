@@ -56,5 +56,6 @@
 
 - name: Keep the public key beside the inventory
   ansible.builtin.copy: {content: "{{ collect_key.stdout }}\n", dest: "{{ keys }}/collect.pub", mode: "0644"}
+  when: collect_key is not skipped  # with --check
   delegate_to: localhost
   become: false

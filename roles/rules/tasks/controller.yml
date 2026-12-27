@@ -2,10 +2,10 @@
   ansible.builtin.assert:
     that:
       - controller_management | select('contains_address', client) | length > 0
-      - port == '22'
-    fail_msg: "The rules admit SSH on port 22 from controller_management. This connection comes from {{ client }} to port {{ port }}"
+      - ssh_port == '22'
+    fail_msg: "The rules admit SSH on port 22 from controller_management. This connection comes from {{ client }} to port {{ ssh_port }}"
     quiet: true
-  vars: {client: "{{ rules_connection.stdout.split()[0] }}", port: "{{ rules_connection.stdout.split()[3] }}"}
+  vars: {client: "{{ rules_connection.stdout.split()[0] }}", ssh_port: "{{ rules_connection.stdout.split()[3] }}"}
 
 - name: Prepare the rules
   ansible.builtin.template: {src: controller.nft.j2, dest: /etc/holoscope/rules.new, mode: "0644", validate: nft -c -f %s}
