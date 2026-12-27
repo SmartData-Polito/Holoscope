@@ -8,7 +8,8 @@ Usage: test.py [PART...]      default: all parts, in this order
   telemetry     state and logs of the machines on their way to the storage, also from a sensor that an attacker controls
   attack        an attacker who controls a sensor
   failures      stopped agent, cut tunnel, failed checks, restarts of the controller and of a sensor
-  removal       end of all experiments
+  playbooks     changed files of experiments, examination of a site with faults, access over SSH, restart of a sensor
+  removal       end of all experiments, removal of a sensor and its return
 
 Parts of upgrade.sh, which installs the working tree over a former release:
   before-upgrade   closes the outbound access of a honeypot and records the site
@@ -26,12 +27,13 @@ import collection  # noqa: E402
 import common  # noqa: E402
 import experiments  # noqa: E402
 import failures  # noqa: E402
+import playbooks  # noqa: E402
 import telemetry  # noqa: E402
 import traffic  # noqa: E402
 import upgrade  # noqa: E402
 
 PARTS = {"experiments": experiments.run, "traffic": traffic.run, "collection": collection.run, "telemetry": telemetry.run,
-         "attack": attack.run, "failures": failures.run, "removal": experiments.end}
+         "attack": attack.run, "failures": failures.run, "playbooks": playbooks.run, "removal": playbooks.end}
 UPGRADE = {"before-upgrade": upgrade.before, "after-upgrade": upgrade.after}
 
 

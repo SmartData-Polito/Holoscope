@@ -1,0 +1,51 @@
+# The files are the experiments of the site. Helm on the controller applies those that differ from what runs.
+- name: Stop without the directory of the experiments
+  ansible.builtin.assert:
+    that: experiments_directory is directory
+    fail_msg: "{{ experiments_directory }} does not exist. It has one file for each experiment, see docs/experiments.md"
+    quiet: true
+
+- name: End an experiment
+  when: end | default('') != ''
+  block:
+    - name: Stop if the experiment still has a file
+      ansible.builtin.assert:
+        that: (experiments_directory ~ '/' ~ end ~ '.yaml') not in experiments_files
+        fail_msg: "Delete {{ experiments_directory }}/{{ end }}.yaml first: the file starts the experiment again"
+        quiet: true
+
+    - name: End it on all sensors
+      ansible.builtin.command: {argv: [helm, uninstall, "{{ end }}", --ignore-not-found]}
+      environment: "{{ experiments_cluster }}"
+      register: experiments_ended
+      changed_when: "'uninstalled' in experiments_ended.stdout"
+
+# A file with a mistake stops the play here, before the first change.
+- name: Compare each file with the running experiment
+  ansible.builtin.shell: |
+    set -euo pipefail
+    wanted=$(helm template "$NAME" /usr/local/share/holoscope/chart -f -)
+    present=$(if [ -n "$(helm list --deployed --short --filter "^$NAME\$")" ]; then helm get manifest "$NAME"; fi)
+    diff -U 1 <(echo "$present") <(echo "$wanted") | tail -n +3 || true
+  args: {executable: /bin/bash, stdin: "{{ lookup('ansible.builtin.file', item) }}"}
+  environment: "{{ experiments_cluster | combine({'NAME': item | basename | splitext | first}) }}"
+  loop: "{{ experiments_files }}"
+  loop_control: {label: "{{ item | basename }}"}
+  register: experiments_compared
+  changed_when: experiments_compared.stdout != ''
+  check_mode: false
+
+- name: Show the differences
+  ansible.builtin.debug: {msg: "{{ item.stdout_lines }}"}
+  loop: "{{ experiments_changed }}"
+  loop_control: {label: "{{ item.item | basename }}"}
+  when: ansible_check_mode or ansible_diff_mode
+
+- name: Apply the changed files
+  ansible.builtin.command:
+    argv: [helm, upgrade, --install, "{{ item.item | basename | splitext | first }}", /usr/local/share/holoscope/chart, -f, "-"]
+    stdin: "{{ lookup('ansible.builtin.file', item.item) }}"
+  environment: "{{ experiments_cluster }}"
+  loop: "{{ experiments_changed }}"
+  loop_control: {label: "{{ item.item | basename }}"}
+  changed_when: true

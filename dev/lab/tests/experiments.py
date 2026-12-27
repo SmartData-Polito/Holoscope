@@ -3,7 +3,7 @@ import json
 import re
 import time
 
-from common import (EXPERIMENTS, SENSORS, active, apply, events, expect, experiments, helm, kubectl, on_sensors, pods, quick, ssh, together,
+from common import (EXPERIMENTS, SENSORS, active, apply, events, expect, experiments, helm, kubectl, on_sensors, playbook, pods, quick, ssh, together,
                     wait_for)
 
 
@@ -14,10 +14,10 @@ def limits(sensor):
 
 
 def start():
-    out = together(*(lambda n=n: apply(n) for n in EXPERIMENTS))
-    expect("one command for each experiment", all("STATUS: deployed" in o for o in out), [o[-200:] for o in out if "deployed" not in o])
-    seconds = active()
-    expect("all sensors have the experiments", seconds is not None, f"after {seconds} s")
+    code, _, out = playbook("experiments")
+    expect("one playbook applies the files of all experiments", code == 0, "" if code == 0 else out[-3000:])
+    seconds = active(timeout=5)
+    expect("all sensors have the experiments when it ends", seconds is not None, f"after {seconds} s")
     targets = ["203.0.113.5:80", "198.51.100.112:80", "203.0.113.70:22", "198.51.100.104:22", "203.0.113.96:5000", "198.51.100.64:5000"]
     seconds = wait_for("answers", lambda: quick(*targets) == ["open"] * 6, 60)  # Cowrie starts slowly
     expect("the honeypots answer on both sensors", seconds is not None, f"after {seconds} s")
@@ -48,6 +48,10 @@ def refusals():
     expect("the cluster refuses a brake above the ceiling of the platform", "UPGRADE FAILED" in out and "less than or equal" in out, out[-150:])
     out = apply("scan", "--set brakes.client=null")
     expect("Helm refuses an experiment without a brake", "schema" in out and "deployed" not in out, out[-150:])
+    before = pods()
+    code, changes, out = playbook("experiments")
+    expect("after a refused change the file is applied again, and the honeypots keep running", code == 0 and changes == {"lab-controller": 2} and
+           pods() == before, changes if code == 0 else out[-3000:])
     foreign = 'honeypot: responder\nsensors: {sensor-1: [198.51.100.90]}\n'
     taken = 'honeypot: responder\nsensors: {sensor-2: ["198.51.100.112-198.51.100.119"]}\n'
     together(lambda: apply("foreign", text=foreign), lambda: apply("taken", text=taken))

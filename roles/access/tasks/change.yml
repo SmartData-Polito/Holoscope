@@ -1,0 +1,40 @@
+- name: Keep the former files, which return without a confirmation
+  ansible.builtin.shell: |
+    set -eu
+    rm -rf {{ access_saved }}
+    mkdir -m 0700 {{ access_saved }}
+    for file in {{ access_changed | map(attribute='dest') | map('quote') | join(' ') }}; do
+      if [ -e "$file" ]; then
+        cp -a --parents "$file" {{ access_saved }}
+        echo "cp -a '{{ access_saved }}$file' '$file'"
+      else
+        echo "rm -f '$file'"
+      fi
+    done > {{ access_saved }}/undo
+    printf '%s\n' {{ access_commands | map('quote') | join(' ') }} >> {{ access_saved }}/undo
+    systemd-run --quiet --collect --unit=holoscope-access-undo --on-active={{ access_seconds }} --timer-property=AccuracySec=1s sh {{ access_saved }}/undo
+  changed_when: true
+
+- name: Install the changed files
+  ansible.builtin.copy: {src: "{{ item.src }}", dest: "{{ item.dest }}", owner: "{{ item.owner | default('root') }}", group: "{{ item.owner | default('root') }}", mode: "{{ item.mode }}"}
+  loop: "{{ access_changed }}"
+  loop_control: {label: "{{ item.dest }}"}
+
+- name: Check the settings of SSH
+  ansible.builtin.command: sshd -t
+  changed_when: false
+
+- name: Put the changed files into effect
+  ansible.builtin.command: "{{ item }}"
+  loop: "{{ access_commands }}"
+  changed_when: true
+
+- name: Close the connection
+  ansible.builtin.meta: reset_connection
+
+- name: Open a new connection
+  ansible.builtin.wait_for_connection: {timeout: 60}
+
+- name: Keep the changed files
+  ansible.builtin.shell: systemctl stop holoscope-access-undo.timer && rm -rf {{ access_saved }}
+  changed_when: true

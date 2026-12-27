@@ -1,0 +1,15 @@
+# Apply the experiments of a site: the files NAME.yaml in the directory "experiments" beside the inventory.
+#
+#   ansible-playbook -i INVENTORY experiments.yml                apply new and changed files
+#   ansible-playbook -i INVENTORY experiments.yml --check        show the differences
+#   ansible-playbook -i INVENTORY experiments.yml -e end=NAME    end an experiment whose file was deleted
+#
+# The playbook ends when all sensors have the experiments. Experiments whose files are unchanged keep running.
+- name: Apply the experiments
+  hosts: controller
+  become: true
+  gather_facts: false
+  roles:
+    - settings
+    - experiments
+    - {role: verify, verify_parts: [cluster], when: not ansible_check_mode}

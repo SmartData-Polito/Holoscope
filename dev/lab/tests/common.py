@@ -1,11 +1,14 @@
 """Commands and checks for the tests of the lab. The machines, addresses and experiments are those of dev/lab."""
 import json
 import os
+import re
 import subprocess
 import time
 from concurrent.futures import ThreadPoolExecutor
 
 LAB = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
+ROOT = os.path.abspath(os.path.join(LAB, "..", ".."))
+STATE = os.path.join(ROOT, ".lab" + os.environ.get("HOLOSCOPE_LAB", ""))
 SENSORS = ("sensor-1", "sensor-2")
 EXPERIMENTS = {"ssh": SENSORS, "web": SENSORS, "scan": SENSORS, "probe": ("sensor-2",)}
 PYTHON = "/cowrie/cowrie-env/bin/python3"  # in the image of Cowrie
@@ -25,6 +28,15 @@ def ssh(machine, command, text=None, timeout=90):
 def program(name):
     with open(os.path.join(LAB, "programs", name), encoding="utf-8") as f:
         return f.read()
+
+
+def playbook(name, *options, inventory=f"{LAB}/inventory.yml"):
+    """Run a playbook of the working tree. Return its exit code, the number of changes of each machine, and its output."""
+    environment = {**os.environ, "LAB_STATE": STATE, "ANSIBLE_FORCE_COLOR": "0", "ANSIBLE_NOCOLOR": "1"}
+    r = subprocess.run(["ansible-playbook", "-i", inventory, f"{name}.yml", *options], cwd=ROOT, env=environment, stdin=subprocess.DEVNULL,
+                       capture_output=True, text=True, timeout=1500)
+    changes = {machine: int(number) for machine, number in re.findall(r"^(\S+) +: ok=\d+ +changed=(\d+)", r.stdout, re.M)}
+    return r.returncode, changes, r.stdout + r.stderr
 
 
 def expect(what, condition, observed=""):

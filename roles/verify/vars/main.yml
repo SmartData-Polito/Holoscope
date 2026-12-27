@@ -1,0 +1,15 @@
+verify_controller: "{{ inventory_hostname in groups['controller'] }}"
+verify_upload: "{{ upload_endpoint | default('') != '' }}"
+verify_services: >-
+  {{ ['holoscope-rules', 'wg-quick@control0', 'k3s', 'holoscope-telemetry']
+     + ((['holoscope-collect.timer', 'holoscope-collect-telemetry'] + (['holoscope-upload.timer', 'holoscope-upload-telemetry'] if verify_upload else []))
+        if verify_controller else ['holoscope-addresses', 'holoscope-capture']) }}
+verify_settings:
+  parts: "{{ verify_parts }}"
+  wait: "{{ verify_wait | int }}"  # -e gives a text
+  services: "{{ verify_services }}"
+  sensor: "{{ not verify_controller }}"
+  sensors: "{{ groups['sensors'] | default([]) }}"
+  experiments: "{{ (experiments_files | map('basename') | map('splitext') | map('first')) if experiments_directory is directory else none }}"
+  upload: "{{ verify_upload }}"
+  hour: "{{ hour }}"

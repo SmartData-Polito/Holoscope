@@ -56,7 +56,7 @@ check_chart() {
   docker run --rm -i "$kubeconform_image" -strict -summary -skip Experiment < "$work/objects.yaml"
 }
 
-check_ansible() { LAB_STATE=/nowhere ansible-playbook -i dev/lab/inventory.yml site.yml --syntax-check; }
+check_ansible() { grep -l '^  hosts:' ./*.yml | LAB_STATE=/nowhere xargs ansible-playbook -i dev/lab/inventory.yml --syntax-check; }
 
 # Workflows, with the shell commands inside. Actions have a fixed commit.
 check_workflows() {

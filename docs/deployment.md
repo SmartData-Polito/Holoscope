@@ -1,7 +1,16 @@
 # Deployment
 
-One playbook installs the controller and all sensors. It runs on the computer of the administrator, needs `ansible-core`
-(tested with 2.22), and connects to the machines over SSH with a user that can use `sudo`.
+Playbooks install and operate a site. They run on the computer of the administrator, need `ansible-core` (tested with 2.22),
+and connect to the machines over SSH with a user that can use `sudo`.
+
+| Playbook | Purpose |
+|---|---|
+| `site.yml` | [Installation](#installation) and [update](#update) of the controller and the sensors |
+| `access.yml` | [SSH with keys only](#access) on all machines, and the keys of the administrators |
+| `experiments.yml` | Start, change and end of the [experiments](experiments.md) |
+| `verify.yml` | [Examination](#examination) of the site, without a change |
+| `restart.yml` | [Restart](#restart) of machines after an update of their system |
+| `remove-sensor.yml` | [Removal of a sensor](#removal-of-a-sensor) |
 
 ## Release
 
@@ -90,6 +99,25 @@ interface of a sensor is outside these rules.
 
 [Storage](storage.md#upload) has the variables of the upload.
 
+## Access
+
+```sh
+ansible-playbook -i sites/NAME/inventory.yml access.yml
+```
+
+The playbook closes SSH for passwords on all machines: `/etc/ssh/sshd_config.d/00-holoscope.conf`. The inventory can add more
+files that decide over the access, such as the keys of the administrators:
+
+```yaml
+access_files:
+  - {src: "{{ inventory_dir }}/administrators.pub", dest: /root/.ssh/authorized_keys, mode: "0600"}
+  - {src: "{{ inventory_dir }}/network.yaml", dest: /etc/netplan/01-network.yaml, mode: "0600", command: netplan apply}
+```
+
+`owner` is the user of the file, by default `root`, and `command` puts a changed file into effect. The playbook changes one
+machine after the other and opens a new connection after each change. Without this connection the former files return 5 minutes
+later. A restart of the machine in these 5 minutes keeps the new files.
+
 ## Installation
 
 ```sh
@@ -107,14 +135,16 @@ The rules replace the service `nftables` of the machine. The playbook stops befo
 own connection. After a change of the rules or of the tunnel it opens a new connection. Without this connection the machine
 returns to its former state 5 minutes later, or when it starts again.
 
-The sensors are then nodes of the cluster and record the traffic of their addresses:
+The playbook examines each machine at its end, and stops before the next one if a service, a recorder or the agent does not
+run. `verify_wait` is the time in seconds that a machine has to reach this state, by default 300.
+
+The sensors are then nodes of the cluster and record the traffic of their addresses. [Experiments](experiments.md) start the
+honeypots:
 
 ```sh
-kubectl get nodes                  # on the controller
-kubectl get pods -n holoscope      # an agent for each sensor, and the collection of the logs
+ansible-playbook -i sites/NAME/inventory.yml experiments.yml
+ansible-playbook -i sites/NAME/inventory.yml verify.yml
 ```
-
-[Experiments](experiments.md) start the honeypots.
 
 ### New sensor
 
@@ -132,9 +162,43 @@ of a sensor appear only in the real run, because the new program generates them.
 - The honeypots keep running, also while K3s restarts.
 - The capture restarts when its program changes. The event `capture-account` with the field `former` has the packets that
   arrived until the next start.
-- A new version of a honeypot starts when its experiment is applied again.
+- A new version of a honeypot starts with `experiments.yml`.
 
 To return to the former release, run its playbook. K3s supports this while the first two numbers of its version are the same.
+
+## Examination
+
+```sh
+ansible-playbook -i sites/NAME/inventory.yml verify.yml
+```
+
+The playbook changes nothing. It fails if one of these conditions does not hold, and names the machine and the problem:
+
+| Part | Condition |
+|---|---|
+| Machines | The services run. A sensor records packets, dropped packets and connections, and its agent has answers of the cluster |
+| Cluster | The sensors are those of the inventory. Each experiment has a file, is `Active`, and runs with its present settings |
+| Data | The last collection of each sensor and the last upload had no problem. They are at most one hour old, those of the telemetry 15 minutes. A sensor that has delivered recordings has a new one in the last 3 hours |
+
+The output has the files that the storage has confirmed in the last 24 hours, with their number and size for each sensor and
+kind. `-e hour=2026-12-20T09` selects one hour in UTC, for a comparison with the content of the storage. Notes report states
+that need no action at once: an update that takes effect with the next restart, a unit of the system that has failed, and
+outbound access that the brakes have closed.
+
+With `--limit controller-1` the playbook examines the site without a connection to the sensors.
+
+## Restart
+
+```sh
+ansible-playbook -i sites/NAME/inventory.yml restart.yml
+```
+
+The playbook restarts the machines with the file `/run/reboot-required`, one at a time, the controller last. It examines each
+machine after the restart, and stops if one does not return to the right state. `-e upgrade=true` first installs the waiting
+packages of the distribution. `-e force=true` restarts all machines, or those of `--limit`.
+
+A sensor records nothing during its restart. While the controller restarts, the sensors continue as in
+[Failures](containment.md#failures).
 
 ## Operation
 
@@ -157,16 +221,17 @@ copy of `/etc/wireguard/control0.key` of the controller outside the controller. 
 
 1. Put the key on the new machine, with the owner `root` and the mode `0600`.
 2. Run the playbook for all machines. The sensors join the new cluster.
-3. Apply the files of the experiments again.
+3. Run `experiments.yml`.
 
 Files that the controller had collected but not uploaded are lost. Without the key, the playbook needs another way to the
 sensors, see `holoscope_management`.
 
 ### Removal of a sensor
 
-To remove a sensor, delete it from the inventory, run the playbook for the controller, and delete its node and its namespace:
+1. Delete the sensor from the files of the experiments, and run `experiments.yml`.
+2. Delete it from the inventory, update the controller, and delete the node of the sensor:
 
-```sh
-kubectl delete node sensor-2
-kubectl delete namespace sensor-2
-```
+   ```sh
+   ansible-playbook -i sites/NAME/inventory.yml site.yml --limit controller-1
+   ansible-playbook -i sites/NAME/inventory.yml remove-sensor.yml -e sensor=sensor-2
+   ```

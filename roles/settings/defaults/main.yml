@@ -10,3 +10,7 @@ control_endpoint: "{{ hostvars[groups['controller'][0]].controller_endpoint }}"
 keys: "{{ inventory_dir }}/keys"
 
 capture_user: 47000  # number of the user and the group holoscope-capture on a sensor
+
+# Files of the experiments, one for each: NAME.yaml is the experiment NAME.
+experiments_directory: "{{ inventory_dir }}/experiments"
+experiments_files: "{{ lookup('ansible.builtin.fileglob', experiments_directory ~ '/*.yaml', wantlist=True) | sort }}"

@@ -4,7 +4,7 @@
 #   ansible-playbook -i INVENTORY site.yml --limit CONTROLLER,SENSOR   a new sensor
 #
 # The firewall is active before K3s starts. A change of the firewall or of the tunnel is undone after 5 minutes if a new
-# connection fails.
+# connection fails. Each machine must have its services running before the installation of the next one begins.
 
 # This play runs before a machine is contacted. The files of the controller contain the addresses of the sensors.
 - name: Check the configuration of Ansible and the control network
@@ -59,6 +59,7 @@
     - collect
     - {role: upload, when: upload_endpoint | default('') != ''}
     - telemetry
+    - {role: verify, when: not ansible_check_mode}
 
 - name: Install the sensors
   hosts: sensors
@@ -66,4 +67,12 @@
   serial: 1
   vars_files: [versions.yml]
   vars: {k3s_mode: agent}
-  roles: [settings, rules, tunnel, recording, telemetry, gvisor, k3s]
+  roles:
+    - settings
+    - rules
+    - tunnel
+    - recording
+    - telemetry
+    - gvisor
+    - k3s
+    - {role: verify, when: not ansible_check_mode}

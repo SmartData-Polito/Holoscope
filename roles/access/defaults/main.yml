@@ -1,0 +1,4 @@
+# More files that decide over the access: [{src: FILE, dest: PATH, owner: USER, mode: "0600", command: COMMAND}]
+# "command" puts a changed file into effect. "owner" and "command" are optional.
+access_files: []
+access_seconds: 300  # time until the former files return

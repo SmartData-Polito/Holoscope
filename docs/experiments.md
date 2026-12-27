@@ -1,6 +1,7 @@
 # Experiments
 
-An experiment is one honeypot on one or more sensors. Its file has four parts:
+An experiment is one honeypot on one or more sensors. Its file is `experiments/NAME.yaml` beside the inventory
+(`experiments_directory` sets another directory), and `NAME` is the name of the experiment. The file has four parts:
 
 | Part | Content |
 |---|---|
@@ -13,32 +14,33 @@ An experiment is one honeypot on one or more sensors. Its file has four parts:
 
 ## Start, change and end
 
-These commands run on the controller, as root. The name of the experiment is `ssh`, and its file is `ssh.yaml`.
-
 ```sh
-helm upgrade --install ssh /usr/local/share/holoscope/chart -f ssh.yaml   # start, or apply a changed file
-kubectl get experiments -A                                               # state on each sensor
-helm history ssh
-helm rollback ssh                                                        # return to the former file
-helm uninstall ssh                                                       # end on all sensors
+ansible-playbook -i sites/NAME/inventory.yml experiments.yml               # apply new and changed files
+ansible-playbook -i sites/NAME/inventory.yml experiments.yml --check       # show the differences, without a change
+ansible-playbook -i sites/NAME/inventory.yml experiments.yml -e end=ssh    # end the experiment ssh, after the deletion of its file
 ```
 
-`helm upgrade` also moves an experiment: it starts the honeypot on sensors that are new in the file, and ends it on those
-that are no longer in it. A changed limit replaces the rules of the experiment within some seconds, and the honeypot keeps
-running. A changed image or setting replaces the honeypot.
+The playbook checks all files before the first change, and applies those that differ from the running experiments. It ends
+when all sensors have the experiments, or fails after 5 minutes (`verify_wait`) with the ones that a sensor does not have. An
+experiment that runs without a file is an error, so a deleted file does not end an experiment by itself.
 
-`--dry-run=server` shows the objects and checks them without a change.
+A changed file also moves an experiment: the honeypot starts on sensors that are new in the file, and ends on those that are no
+longer in it. A changed limit replaces the rules of the experiment within some seconds, and the honeypot keeps running. A
+changed image or setting replaces the honeypot, also after an update of Holoscope that has a new image.
+
+Helm on the controller keeps the experiments. `kubectl get experiments -A` shows their state on each sensor, and
+`helm history ssh` the files that were applied before.
 
 ## Refusals
 
 | Place | Refuses |
 |---|---|
-| Helm | Unknown settings, missing limits, images without a digest, honeypots without a limit for `cpu`, `memory` or `ephemeral-storage` |
+| Helm, before the first change | Unknown settings, missing limits, images without a digest, honeypots without a limit for `cpu`, `memory` or `ephemeral-storage` |
 | Cluster | Limits above the ceiling of the platform, a closure shorter than 60s, resources above the highest ones of the platform, pods outside gVisor |
 | Sensor | Addresses that it does not capture, addresses of another experiment, limits above its own ceiling |
 
-A refusal by Helm or by the cluster is the answer to the command. The sensor writes its refusal to the state of the
-experiment. The older of two experiments keeps an address that both have.
+A refusal is the error of the playbook. The sensor also writes its refusal to the state of the experiment. The older of two
+experiments keeps an address that both have.
 
 ## State
 

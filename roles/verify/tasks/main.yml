@@ -1,0 +1,20 @@
+# Reads the state of a machine, and changes nothing. The program runs from its standard input and is not installed.
+- name: Read the state
+  ansible.builtin.command:
+    argv: [python3, "-", "{{ verify_settings | to_json }}"]
+    stdin: "{{ lookup('ansible.builtin.file', 'holoscope-verify') }}"
+  register: verify_state
+  changed_when: false
+  check_mode: false
+
+- name: Show the notes and the deliveries
+  ansible.builtin.debug: {msg: "{{ lines }}"}
+  vars: {lines: "{{ (verify_state.stdout | from_json).notes + (verify_state.stdout | from_json).deliveries }}"}
+  when: lines | length > 0
+
+- name: Stop at a problem
+  ansible.builtin.assert:
+    that: problems | length == 0
+    fail_msg: "{{ problems }}"
+    success_msg: "{{ inventory_hostname }} has no problem ({{ verify_parts | join(', ') }})"
+  vars: {problems: "{{ (verify_state.stdout | from_json).problems }}"}

@@ -1,0 +1,3 @@
+verify_parts: [machine]   # also cluster and data on the controller, see files/holoscope-verify
+verify_wait: 300          # seconds that the machine has to reach the right state
+hour: ""                  # deliveries of one hour in UTC, such as 2026-12-20T09, instead of the last 24 hours

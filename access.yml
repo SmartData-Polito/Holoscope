@@ -1,0 +1,13 @@
+# Protect the access to the machines over SSH: keys only, and the files of "access_files" of the inventory, such as the keys
+# of the administrators.
+#
+#   ansible-playbook -i INVENTORY access.yml
+#
+# Without a new connection after a change, the former files return 5 minutes later.
+- name: Protect the access
+  hosts: all
+  become: true
+  gather_facts: false
+  serial: 1
+  any_errors_fatal: true
+  roles: [settings, access]

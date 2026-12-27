@@ -1,0 +1,24 @@
+# Restart the machines that wait for it after an update, one at a time, the controller last.
+#
+#   ansible-playbook -i INVENTORY restart.yml                             machines with /run/reboot-required
+#   ansible-playbook -i INVENTORY restart.yml -e upgrade=true             install the waiting packages first
+#   ansible-playbook -i INVENTORY restart.yml --limit NAME -e force=true
+#
+# The playbook stops at the first machine that does not return to the right state. The honeypots of the other sensors keep
+# running, also while the controller restarts.
+- name: Restart the sensors
+  hosts: sensors
+  become: true
+  gather_facts: false
+  serial: 1
+  any_errors_fatal: true
+  roles: [settings, restart, verify]
+
+- name: Restart the controller
+  hosts: controller
+  become: true
+  gather_facts: false
+  roles:
+    - settings
+    - restart
+    - {role: verify, verify_parts: [machine, cluster]}

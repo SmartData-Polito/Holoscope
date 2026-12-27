@@ -1,0 +1,12 @@
+- name: Install the waiting packages
+  ansible.builtin.apt: {update_cache: true, upgrade: safe}
+  environment: {NEEDRESTART_MODE: l}  # the restart of the machine follows, so no service restarts before
+  when: upgrade | bool
+
+- name: Look for an update that needs a restart
+  ansible.builtin.stat: {path: /run/reboot-required}
+  register: restart_required
+
+- name: Restart the machine
+  ansible.builtin.reboot: {reboot_timeout: 900, post_reboot_delay: 20}
+  when: restart_required.stat.exists or force | bool

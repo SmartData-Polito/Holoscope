@@ -1,0 +1,30 @@
+# Take a sensor out of the cluster. Delete it from the inventory and from the files of the experiments first, and run
+# site.yml for the controller.
+#
+#   ansible-playbook -i INVENTORY remove-sensor.yml -e sensor=NAME
+- name: Remove a sensor
+  hosts: controller
+  become: true
+  gather_facts: false
+  tasks:
+    - name: Read the sensors that the controller collects from
+      ansible.builtin.command: cat /etc/holoscope/collect.json
+      register: remove_collected
+      changed_when: false
+      check_mode: false
+
+    - name: Stop if the sensor still belongs to the site
+      ansible.builtin.assert:
+        that:
+          - sensor is match('[a-z0-9]([a-z0-9-]*[a-z0-9])?$')
+          - sensor not in groups['all']
+          - sensor not in (remove_collected.stdout | from_json).sensors
+        fail_msg: "Delete {{ sensor }} from the inventory, and run site.yml with --limit {{ inventory_hostname }}"
+        quiet: true
+
+    # The namespace of the platform and those of Kubernetes have no such label.
+    - name: Delete its node, its experiments and its namespace
+      ansible.builtin.command: "k3s kubectl delete {{ item }} --ignore-not-found --timeout=120s"
+      loop: ["node {{ sensor }}", "namespace -l holoscope.io/sensor={{ sensor }}"]
+      register: remove_deleted
+      changed_when: "'deleted' in remove_deleted.stdout"

@@ -1,0 +1,2 @@
+force: false     # also a machine that no update asks to restart
+upgrade: false   # install the waiting packages of the distribution before

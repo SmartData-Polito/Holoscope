@@ -1,0 +1,228 @@
+#!/usr/bin/env python3
+"""Read the state of a machine of Holoscope and print what is wrong. The program changes nothing.
+
+Usage: holoscope-verify SETTINGS      JSON, written by the role "verify":
+
+  {"parts": ["machine", "cluster", "data"], "wait": 180, "services": ["holoscope-rules", ...], "sensor": false,
+   "sensors": ["sensor-1"], "experiments": ["ssh"], "upload": true, "hour": ""}
+
+Parts
+  machine   the services run, and on a sensor also the recorders and the agent
+  cluster   the sensors, the pods of the platform and the experiments, on the controller
+  data      results of the collection and of the upload, and the delivered files, on the controller
+
+"wait" is the time in seconds that the machine has to reach the right state. The answer is one JSON object with "problems",
+"notes" and "deliveries", each a list of lines. "experiments" has the names of the files, or null without such a directory.
+The deliveries are those of the last 24 hours, or of one "hour" in UTC, such as 2026-12-20T09.
+"""
+import calendar
+import contextlib
+import glob
+import json
+import os
+import re
+import sqlite3
+import subprocess
+import sys
+import time
+
+PAUSE = 5            # seconds between two examinations while the program waits
+SILENCE = 180        # seconds without an answer of the cluster, or without the report of an experiment
+COLLECTION = 3600    # seconds since the last complete round of a sensor. A round begins 10 minutes after the last one.
+TELEMETRY = 900      # the same for the telemetry, whose rounds begin after one minute
+PACKETS = 3 * 3600   # seconds since the last delivered recording of a sensor that has delivered some. A file has one hour.
+DAY = 86400
+RECORDERS = {"dumpcap": "packets", "tcpdump": "dropped packets", "conntrack": "connections"}
+AGENT_ERRORS = ("agent-error", "status-not-written")
+OWN = re.compile(r"(holoscope|k3s|wg-quick)[@.-]")
+ROUNDS = ("holoscope-collect.service", "holoscope-upload.service")  # fail with one sensor or file: the part "data" has their results
+
+
+def run(*command):
+    return subprocess.run(command, capture_output=True, text=True, timeout=60, check=False).stdout
+
+
+def objects(kind, *options):
+    """Objects of the cluster. A cluster without an answer raises ValueError."""
+    return json.loads(run("k3s", "kubectl", "get", kind, *options, "-o", "json"))["items"]
+
+
+def seconds(stamp):
+    return calendar.timegm(time.strptime(stamp, "%Y-%m-%dT%H:%M:%SZ"))
+
+
+def read(path):
+    with open(path, encoding="utf-8") as f:
+        return json.load(f)
+
+
+class State:
+    """One examination. "root" is the directory of the files, for the tests."""
+
+    def __init__(self, settings, root="/", now=None):
+        self.settings, self.root, self.now = settings, root, now or time.time()
+        self.problems, self.notes, self.deliveries = [], [], []
+
+    def path(self, name):
+        return os.path.join(self.root, name.lstrip("/"))
+
+    # The machine
+
+    def machine(self):
+        names = self.settings["services"]
+        for name, state in zip(names, run("systemctl", "is-active", *names).split()):
+            if state != "active":
+                self.problems.append(f"the service {name} is {state}")
+        for line in run("systemctl", "list-units", "--failed", "--plain", "--no-legend").splitlines():
+            if line.strip() and (name := line.split()[0]) not in ROUNDS:
+                (self.problems if OWN.match(name) else self.notes).append(f"{name} has failed")
+        if self.settings["sensor"]:
+            self.recorders()
+            self.agent()
+        if os.path.exists(self.path("/run/reboot-required")):
+            self.notes.append("an update takes effect with the next restart")
+
+    def recorders(self):
+        group = run("systemctl", "show", "-P", "ControlGroup", "holoscope-capture").strip()
+        present = set()
+        with contextlib.suppress(OSError):
+            with open(self.path(f"/sys/fs/cgroup{group}/cgroup.procs"), encoding="utf-8") as f:
+                for process in f.read().split():
+                    with contextlib.suppress(OSError), open(self.path(f"/proc/{process}/comm"), encoding="utf-8") as name:
+                        present.add(name.read().strip())
+        self.problems += [f"no {name} runs: the {what} are not recorded" for name, what in RECORDERS.items() if name not in present]
+
+    def agent(self):
+        try:
+            age = self.now - os.stat(self.path("/var/lib/holoscope/agent/cluster.json")).st_mtime
+        except OSError:
+            self.problems.append("the agent has never had an answer of the cluster")
+            return
+        if age > SILENCE:
+            self.problems.append(f"the agent has no answer of the cluster since {age:.0f} s")
+        recent = {}
+        for path in sorted(glob.glob(self.path("/var/lib/holoscope/agent/events/*.jsonl")))[-2:]:
+            with open(path, encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    if any(name in line for name in AGENT_ERRORS):
+                        with contextlib.suppress(ValueError, KeyError):
+                            event = json.loads(line)
+                            if event["event"] in AGENT_ERRORS and self.now - seconds(event["@timestamp"]) < 60:
+                                recent[event["event"]] = event.get("error") or event.get("reason")
+        self.problems += [f"the agent reports {name}: {reason}" for name, reason in recent.items()]
+
+    # The cluster
+
+    def cluster(self):
+        try:
+            nodes, sets, pods, experiments = objects("nodes"), objects("daemonsets", "-A"), objects("pods", "-A"), objects("experiments", "-A")
+        except (ValueError, KeyError, OSError, subprocess.TimeoutExpired):
+            self.problems.append("the cluster gives no answer")
+            return
+        ready = {n["metadata"]["name"]: self.condition(n) for n in nodes}
+        for name in self.settings["sensors"]:
+            if not ready.get(name):
+                self.problems.append(f"{name} is {'not ready' if name in ready else 'not in the cluster'}")
+        self.problems += [f"{name} is in the cluster and not in the inventory" for name in sorted(set(ready) - set(self.settings["sensors"]))]
+        rolled = {}
+        for d in sets:
+            m, s = d["metadata"], d["status"]
+            rolled[m["namespace"], m["name"]] = s.get("observedGeneration") == m["generation"] and \
+                s["desiredNumberScheduled"] == s.get("updatedNumberScheduled", 0) == s.get("numberReady", 0)
+        self.problems += [f"the pods of {name} are not all ready" for (space, name), done in sorted(rolled.items()) if space == "holoscope" and not done]
+        self.experiments(experiments, rolled, pods)
+
+    @staticmethod
+    def condition(o):
+        return any(c["type"] == "Ready" and c["status"] == "True" for c in o["status"].get("conditions", []))
+
+    def experiments(self, found, rolled, pods):
+        addresses = {}
+        for p in pods:
+            if self.condition(p) and "deletionTimestamp" not in p["metadata"]:
+                key = p["metadata"]["namespace"], p["metadata"].get("labels", {}).get("holoscope.io/experiment")
+                addresses.setdefault(key, []).append(p["status"].get("podIP"))
+        files, names = self.settings["experiments"], {e["metadata"]["name"] for e in found}
+        if files is not None:
+            self.problems += [f"the experiment {n} has a file and does not run" for n in sorted(set(files) - names)]
+            self.problems += [f"the experiment {n} runs and has no file" for n in sorted(names - set(files))]
+        for e in sorted(found, key=lambda e: (e["metadata"]["name"], e["metadata"]["namespace"])):
+            m, s = e["metadata"], e.get("status", {})
+            key, what = (m["namespace"], m["name"]), f"the experiment {m['name']} on {m['namespace']}"
+            state = s.get("state", "without a state")
+            if state != "Active":
+                self.problems.append(f"{what} is {state}{': ' if s.get('message') else ''}{s.get('message', '')[:300]}")
+            elif self.now - seconds(s["reportedAt"]) > SILENCE:
+                self.problems.append(f"{what} has no report since {s['reportedAt']}")
+            elif not rolled.get(key) or s.get("observedGeneration") != m["generation"] or addresses.get(key) != [s.get("pod")]:
+                self.problems.append(f"{what} still has a former state")
+            elif s.get("outbound") == "closed":
+                self.notes.append(f"{what} has its outbound access closed by the brakes")
+
+    # The data
+
+    def data(self):
+        for configuration, limit, what in (("collect", COLLECTION, "recordings"), ("collect-telemetry", TELEMETRY, "telemetry")):
+            self.collection(self.path(f"/etc/holoscope/{configuration}.json"), limit, what)
+        if self.settings["upload"]:
+            for name, limit, what in (("holoscope-upload", COLLECTION, "recordings"), ("holoscope-upload-telemetry", TELEMETRY, "telemetry")):
+                self.upload(self.path(f"/var/lib/{name}"), limit, what)
+
+    def collection(self, path, limit, what):
+        config = read(path)
+        for name in config["sensors"]:
+            try:
+                state = read(self.path(f"{config['directory']}/state/{name}.json"))
+            except (OSError, ValueError):
+                self.problems.append(f"the {what} of {name} were never collected")
+                continue
+            if state["problems"]:
+                self.problems.append(f"collection of the {what} of {name}: {state['problems'][0]}")
+            elif self.now - seconds(state["last_success"]) > limit:
+                self.problems.append(f"the last collection of the {what} of {name} was at {state['last_success']}")
+
+    def upload(self, folder, limit, what):
+        try:
+            state = read(f"{folder}/upload.json")
+        except (OSError, ValueError):
+            self.problems.append(f"the {what} were never uploaded")
+            return
+        if state["problems"]:
+            self.problems.append(f"upload of the {what}: {state['problems'][0]}")
+        elif self.now - seconds(state["time"]) > limit:
+            self.problems.append(f"the last upload of the {what} ended at {state['time']}")
+        hour = self.settings["hour"]
+        begin = calendar.timegm(time.strptime(hour, "%Y-%m-%dT%H")) if hour else self.now - DAY
+        end, count, newest = begin + 3600 if hour else self.now + DAY, {}, {}
+        with contextlib.closing(sqlite3.connect(f"file:{folder}/delivered.db?mode=ro", uri=True)) as db:
+            for name, size, at in db.execute("select name, bytes, time from delivered where time >= ?", (min(begin, self.now - DAY),)):
+                parts = dict(p.split("=", 1) for p in name.split("/") if "=" in p)
+                key = parts.get("sensor", "-"), name.split("/")[1]
+                newest[key] = max(at, newest.get(key, 0))
+                if begin <= at < end:
+                    files, total = count.get(key, (0, 0))
+                    count[key] = files + 1, total + size
+        for (sensor, kind), (files, total) in sorted(count.items()):
+            self.deliveries.append(f"{sensor} {kind}: {files} files, {total} bytes, last at {time.strftime('%H:%M:%SZ', time.gmtime(newest[sensor, kind]))}")
+        self.problems += [f"the last recording of {sensor} was delivered {(self.now - at) / 3600:.1f} hours ago"
+                          for (sensor, kind), at in sorted(newest.items()) if kind == "packets" and self.now - at > PACKETS]
+
+    def examine(self):
+        for part in self.settings["parts"]:
+            try:
+                getattr(self, part)()
+            except (OSError, ValueError, KeyError, TypeError, sqlite3.Error, subprocess.SubprocessError) as e:
+                self.problems.append(f"the state of the {part} is not readable: {type(e).__name__}: {e}")
+        return self
+
+
+def main():
+    settings = json.loads(sys.argv[1])
+    end = time.monotonic() + settings["wait"]
+    while (state := State(settings).examine()).problems and time.monotonic() < end:
+        time.sleep(PAUSE)
+    print(json.dumps({"problems": state.problems, "notes": state.notes, "deliveries": state.deliveries}))
+
+
+if __name__ == "__main__":
+    main()

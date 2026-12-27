@@ -1,0 +1,2 @@
+experiments_cluster: {KUBECONFIG: /etc/rancher/k3s/k3s.yaml}
+experiments_changed: "{{ experiments_compared.results | selectattr('stdout', 'ne', '') }}"

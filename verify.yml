@@ -1,0 +1,14 @@
+# Read the state of a site and stop with an error if something is wrong. Nothing is changed.
+#
+#   ansible-playbook -i INVENTORY verify.yml                          machines, cluster, experiments, collection and upload
+#   ansible-playbook -i INVENTORY verify.yml --limit CONTROLLER       without a connection to the sensors
+#   ansible-playbook -i INVENTORY verify.yml -e hour=2026-12-20T09    with the deliveries of one hour in UTC
+#
+# The answer also has the files that the storage has confirmed, by sensor and kind.
+- name: Verify the machines
+  hosts: all
+  become: true
+  gather_facts: false
+  roles:
+    - settings
+    - {role: verify, verify_wait: 30, verify_parts: "{{ ['machine', 'cluster', 'data'] if inventory_hostname in groups['controller'] else ['machine'] }}"}

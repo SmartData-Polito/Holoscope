@@ -2,10 +2,10 @@
 
 Holoscope collects data about scans and attacks on the Internet with distributed honeypots. Sensors receive the traffic of
 unused IP addresses, record it and answer with honeypots. One controller runs experiments on all sensors: a file
-states the honeypot, its addresses on each sensor and its limits, and one command applies it.
+states the honeypot, its addresses on each sensor and its limits, and one playbook applies it.
 
 ```yaml
-# ssh.yaml
+# sites/NAME/experiments/ssh.yaml
 honeypot: cowrie
 sensors:
   sensor-1: [203.0.113.64/27]
@@ -16,7 +16,7 @@ brakes:
 ```
 
 ```sh
-helm upgrade --install ssh /usr/local/share/holoscope/chart -f ssh.yaml
+ansible-playbook -i sites/NAME/inventory.yml experiments.yml
 ```
 
 | Component | Function |
@@ -45,14 +45,19 @@ helm upgrade --install ssh /usr/local/share/holoscope/chart -f ssh.yaml
    ansible-playbook -i sites/NAME/inventory.yml site.yml
    ```
 
-4. Start an [experiment](docs/experiments.md) on the controller.
+4. Write the files of the [experiments](docs/experiments.md) and start them:
+
+   ```sh
+   ansible-playbook -i sites/NAME/inventory.yml experiments.yml
+   ansible-playbook -i sites/NAME/inventory.yml verify.yml
+   ```
 
 ## Documentation
 
 | Document | Content |
 |---|---|
 | [Experiments](docs/experiments.md) | Start, change and end experiments, honeypots and their settings |
-| [Deployment](docs/deployment.md) | Inventory, installation, updates, operation |
+| [Deployment](docs/deployment.md) | Playbooks, inventory, installation, updates, examination, operation |
 | [Containment and brakes](docs/containment.md) | Limits of the traffic, reactions, rights of a sensor, residual risks |
 | [Design](docs/design.md) | Networks, components, recordings and their formats |
 | [Telemetry](docs/telemetry.md) | State and logs of the machines, limits, and what they show about a machine under attack |

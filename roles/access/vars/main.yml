@@ -1,0 +1,4 @@
+access_all: "{{ [{'src': 'sshd.conf', 'dest': '/etc/ssh/sshd_config.d/00-holoscope.conf', 'mode': '0644', 'command': 'systemctl reload ssh'}] + access_files }}"
+access_changed: "{{ access_compared.results | selectattr('changed') | map(attribute='item') }}"
+access_commands: "{{ access_changed | selectattr('command', 'defined') | map(attribute='command') | unique }}"
+access_saved: /var/lib/holoscope-access  # the former files during a change

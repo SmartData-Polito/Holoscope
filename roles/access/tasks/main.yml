@@ -1,0 +1,28 @@
+- name: Compare the files
+  ansible.builtin.copy: {src: "{{ item.src }}", dest: "{{ item.dest }}", owner: "{{ item.owner | default('root') }}", group: "{{ item.owner | default('root') }}", mode: "{{ item.mode }}"}
+  loop: "{{ access_all }}"
+  loop_control: {label: "{{ item.dest }}"}
+  register: access_compared
+  check_mode: true
+
+- name: Change the files
+  ansible.builtin.include_tasks: change.yml
+  when: access_compared is changed and not ansible_check_mode
+
+# A setting in another file can win over the one of Holoscope.
+- name: Read the settings that SSH uses
+  ansible.builtin.command: sshd -T
+  register: access_sshd
+  changed_when: false
+  check_mode: false
+  when: not (access_compared is changed and ansible_check_mode)
+
+- name: Stop if a password opens the machine
+  ansible.builtin.assert:
+    that:
+      - "'passwordauthentication no' in access_sshd.stdout_lines"
+      - "'kbdinteractiveauthentication no' in access_sshd.stdout_lines"
+      - "'permitrootlogin yes' not in access_sshd.stdout_lines"
+    fail_msg: "SSH does not use /etc/ssh/sshd_config.d/00-holoscope.conf: sshd_config needs its Include line before other settings"
+    quiet: true
+  when: access_sshd is not skipped
